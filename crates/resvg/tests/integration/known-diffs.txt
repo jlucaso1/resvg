@@ -18,7 +18,6 @@ tests/paint-servers/linearGradient/color-interpolation=linearRGB-with-stop-opaci
 tests/paint-servers/pattern/fractional-tile-size
 tests/paint-servers/pattern/invalid-patternUnits-and-patternContentUnits
 tests/paint-servers/pattern/text-child
-tests/paint-servers/pattern/transform-and-patternTransform
 tests/paint-servers/pattern/with-patternTransform
 tests/painting/context/in-marker
 tests/painting/context/in-nested-use-and-marker
@@ -49,7 +48,6 @@ tests/shapes/line/no-y1-coordinate
 tests/structure/image/embedded-16bit-png
 tests/structure/image/no-width-and-height-on-svg
 tests/structure/image/preserveAspectRatio=xMidYMid-slice-on-svg
-tests/structure/image/raster-image-and-size-with-odd-numbers
 tests/structure/svg/deeply-nested-svg
 tests/structure/svg/nested-svg-one-with-rect-and-one-with-viewBox
 tests/structure/svg/nested-svg-with-overflow-auto
