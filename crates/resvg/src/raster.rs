@@ -261,6 +261,17 @@ struct LowpSink<'a> {
     opaque: bool,
 }
 
+#[inline]
+fn lowp_straight(paint: &Paint, x: i32, y: i32) -> [u32; 4] {
+    match paint.sample_lowp_bytes(x as f64 + 0.5, y as f64 + 0.5) {
+        Some(b) => b.map(u32::from),
+        None => {
+            let c = paint.sample_straight_float(x as f64 + 0.5, y as f64 + 0.5);
+            std::array::from_fn(|i| c[i].round().clamp(0.0, 255.0) as u32)
+        }
+    }
+}
+
 impl LowpSink<'_> {
     fn put(&mut self, x: i32, y: i32, coverage_byte: u32) {
         if x < 0 || y < 0 {
@@ -274,16 +285,7 @@ impl LowpSink<'_> {
         if idx + 4 > self.data.len() {
             return;
         }
-        let straight: [u32; 4] = match self.paint.sample_lowp_bytes(x as f64 + 0.5, y as f64 + 0.5)
-        {
-            Some(b) => b.map(u32::from),
-            None => {
-                let c = self
-                    .paint
-                    .sample_straight_float(x as f64 + 0.5, y as f64 + 0.5);
-                std::array::from_fn(|i| c[i].round().clamp(0.0, 255.0) as u32)
-            }
-        };
+        let straight: [u32; 4] = lowp_straight(self.paint, x, y);
         let cov = coverage_byte.min(255);
         let data = &mut self.data[idx..idx + 4];
         if self.opaque {
@@ -413,10 +415,45 @@ impl LowpSink<'_> {
 
 impl FillSink for LowpSink<'_> {
     fn span(&mut self, x0: i32, x1: i32, y: i32) {
-        if !self.span_fast(x0, x1, y) {
+        if self.span_fast(x0, x1, y) {
+            return;
+        }
+        // Paints without a span form keep per-pixel sampling,
+        // but fully covered pixels still take the coverage-255
+        // reduction in `blend_lowp_full` over one row slice
+        // instead of the checked indexing in `put`.
+        if x0 < 0 || y < 0 || x1 <= x0 {
             for x in x0..x1 {
                 self.put(x, y, 255);
             }
+            return;
+        }
+        let width = self.width as usize;
+        let start = (y as usize)
+            .checked_mul(width)
+            .and_then(|row| row.checked_add(x0 as usize))
+            .and_then(|px| px.checked_mul(4));
+        let end = (y as usize)
+            .checked_mul(width)
+            .and_then(|row| row.checked_add(x1 as usize))
+            .and_then(|px| px.checked_mul(4));
+        let (Some(start), Some(end)) = (start, end) else {
+            for x in x0..x1 {
+                self.put(x, y, 255);
+            }
+            return;
+        };
+        let paint = self.paint;
+        let opaque = self.opaque;
+        let Some(row) = self.data.get_mut(start..end) else {
+            for x in x0..x1 {
+                self.put(x, y, 255);
+            }
+            return;
+        };
+        for (i, chunk) in row.chunks_exact_mut(4).enumerate() {
+            let straight = lowp_straight(paint, x0 + i as i32, y);
+            blend_lowp_full(chunk, straight, opaque);
         }
     }
 
@@ -478,8 +515,64 @@ impl SolidSink<'_> {
 
 impl FillSink for SolidSink<'_> {
     fn span(&mut self, x0: i32, x1: i32, y: i32) {
-        for x in x0..x1 {
-            self.put(x, y, 255);
+        // Fully covered pixels, so coverage is 255 throughout
+        // and the put constants are span-wide. The reduced forms
+        // keep the same integer results as put at coverage 255:
+        // opaque pixels become the premultiplied bytes, and
+        // translucent pixels keep one div255 per channel.
+        if x0 < 0 || y < 0 || x1 <= x0 {
+            for x in x0..x1 {
+                self.put(x, y, 255);
+            }
+            return;
+        }
+        let width = self.width as usize;
+        let start = (y as usize)
+            .checked_mul(width)
+            .and_then(|row| row.checked_add(x0 as usize))
+            .and_then(|px| px.checked_mul(4));
+        let end = (y as usize)
+            .checked_mul(width)
+            .and_then(|row| row.checked_add(x1 as usize))
+            .and_then(|px| px.checked_mul(4));
+        let (Some(start), Some(end)) = (start, end) else {
+            for x in x0..x1 {
+                self.put(x, y, 255);
+            }
+            return;
+        };
+        let Some(row) = self.data.get_mut(start..end) else {
+            for x in x0..x1 {
+                self.put(x, y, 255);
+            }
+            return;
+        };
+        if self.opaque {
+            let px = [
+                div255(self.premult[0] * 255).min(255) as u8,
+                div255(self.premult[1] * 255).min(255) as u8,
+                div255(self.premult[2] * 255).min(255) as u8,
+                div255(255 * 255).min(255) as u8,
+            ];
+            for chunk in row.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px);
+            }
+            return;
+        }
+        let sa = div255(self.alpha * 255);
+        let rest = 255 - sa;
+        let p = [
+            div255(self.premult[0] * 255),
+            div255(self.premult[1] * 255),
+            div255(self.premult[2] * 255),
+        ];
+        for chunk in row.chunks_exact_mut(4) {
+            for c in 0..3 {
+                let out = p[c] + div255(u32::from(chunk[c]) * rest);
+                chunk[c] = out.min(255) as u8;
+            }
+            let out_a = sa + div255(u32::from(chunk[3]) * rest);
+            chunk[3] = out_a.min(255) as u8;
         }
     }
 
@@ -687,11 +780,11 @@ fn fill_supersampled<S: FillSink>(
         inters.clear();
         inters.extend(keyed.iter().map(|k| (0.0, k.1, k.2)));
         let row_off = ((py - row0) as usize) * cols;
-        for (li, ri) in spans(&inters, rule) {
+        for_each_span(&inters, rule, |li, ri| {
             let xl = seg_x_sub(&segs[li], sy).max(col0 * 4);
             let xr = seg_x_sub(&segs[ri], sy).min(col1 * 4);
             if xr <= xl {
-                continue;
+                return;
             }
             let fb = xl & 3;
             let fe = xr & 3;
@@ -709,36 +802,39 @@ fn fill_supersampled<S: FillSink>(
                 } else {
                     count += 1;
                 }
-                for k in 0..count {
-                    add_catch(
-                        &mut alpha,
-                        row_off + ((first + k) - col0) as usize,
-                        max_value,
-                    );
+                let istart = row_off + ((first - col0) as usize);
+                let iend = istart + count as usize;
+                for a in &mut alpha[istart..iend] {
+                    *a = a.saturating_add(max_value);
                 }
                 if fe != 0 {
                     let idx = row_off + ((xr >> 2) - col0) as usize;
                     alpha[idx] = alpha[idx].saturating_add((fe << 4) as u8);
                 }
             }
-        }
+        });
     }
-    for row in row0..row1 {
+    for (ri, row_alpha) in alpha.chunks_exact(cols).enumerate() {
+        let row = row0 + ri as i32;
         let mut x = col0;
+        let mut i = 0usize;
         while x < col1 {
-            let a = alpha[((row - row0) as usize) * cols + ((x - col0) as usize)];
+            let a = row_alpha[i];
             if a == 0 {
                 x += 1;
+                i += 1;
                 continue;
             }
             if a < 255 {
                 sink.pixel(x, row, f64::from(a) / 255.0);
                 x += 1;
+                i += 1;
                 continue;
             }
             let run_start = x;
-            while x < col1 && alpha[((row - row0) as usize) * cols + ((x - col0) as usize)] >= 255 {
+            while x < col1 && row_alpha[i] >= 255 {
                 x += 1;
+                i += 1;
             }
             sink.span(run_start, x, row);
         }
@@ -1396,9 +1492,11 @@ fn sweep<S: FillSink>(
     }
 }
 
-/// Pair sorted intersections into spans. Returns edge index pairs.
-fn spans<T>(inters: &[(T, i32, usize)], rule: usvg::FillRule) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+fn for_each_span<T>(
+    inters: &[(T, i32, usize)],
+    rule: usvg::FillRule,
+    mut f: impl FnMut(usize, usize),
+) {
     match rule {
         usvg::FillRule::NonZero => {
             let mut winding: i32 = 0;
@@ -1410,17 +1508,23 @@ fn spans<T>(inters: &[(T, i32, usize)], rule: usvg::FillRule) -> Vec<(usize, usi
                     start = Some(ei);
                 } else if before != 0 && winding == 0 {
                     if let Some(s) = start.take() {
-                        out.push((s, ei));
+                        f(s, ei);
                     }
                 }
             }
         }
         usvg::FillRule::EvenOdd => {
             for pair in inters.chunks_exact(2) {
-                out.push((pair[0].2, pair[1].2));
+                f(pair[0].2, pair[1].2);
             }
         }
     }
+}
+
+/// Pair sorted intersections into spans. Returns edge index pairs.
+fn spans<T>(inters: &[(T, i32, usize)], rule: usvg::FillRule) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for_each_span(inters, rule, |li, ri| out.push((li, ri)));
     out
 }
 
