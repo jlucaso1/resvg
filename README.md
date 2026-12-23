@@ -38,12 +38,25 @@ Losses are reported with the same prominence as wins.
 
 | Measure | Upstream | This fork |
 |---|---|---|
-| Binary size, stripped | pending | pending |
+| Binary size, stripped | 3,937,992 bytes at `d08bae06` | pending |
 | Median wall time, corpus total | pending | pending |
 | Peak RSS, highest value over the corpus | pending | pending |
-| Visual suite passes | pending | pending |
+| Visual suite passes, cargo run | 1859 passed, 0 failed | pending |
 
-Machine, date and commit pair land here with the first measured run.
+The upstream figures above come from the A/A calibration runs in
+`bench/results/2026-12-23-aa-calibration/`.
+Those runs used the upstream binary in both slots.
+They measure noise and set the baseline. They do not compare backends.
+The cargo suite ran upstream code `d08bae06` in a tree at `e7ed8f6`
+with the bench directory as the only addition.
+Median wall time ratios between slots ranged from 0.5744 to 1.3250
+in the first calibration run and from 0.8867 to 1.0824 in the second.
+Read that range as a noise floor on that machine under that load.
+A wall time difference inside the band is not proof.
+Peak RSS slot medians differed by at most 20 KiB per file.
+The CLI fidelity baseline passes 1845 of 1850 files.
+Its 5 failures sit in the structure category and predate any backend change.
+`bench/README.md` lists them and gives the full method.
 
 ## How the numbers are produced
 
@@ -59,7 +72,8 @@ The short version follows.
   binary size, stripped size and sha256 for each binary.
   It takes an exclusive `flock` on `/tmp/opencode/bench.lock` when that
   directory exists, so two bench runs on one machine do not overlap.
-  It also records whether cargo or rustc processes were running at start.
+  It records the load average and whether cargo or rustc processes were
+  running at start, and it can refuse to start above a load limit.
 - `bench/fidelity.py` renders the upstream visual suite tests at width 300
   and compares each output with the reference PNG.
   A pixel differs when any channel differs by more than 1.
