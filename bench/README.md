@@ -28,11 +28,29 @@ The corpus covers four required shapes plus one stroke case.
 | `large-illustration.svg` | large illustration | 2000 by 1500, layered paths and blobs |
 | `gradient-filter.svg` | gradient/filter heavy | gradients, pattern, blur, drop shadow, turbulence, clip, mask |
 | `text-heavy.svg` | text heavy | repeated text lines in three generic families, plus text on a path |
+| `text-heavy-real.svg` | text heavy | same layout and words with the Noto families named in `crates/resvg/tests/fonts` |
 | `strokes.svg` | strokes and dashes | 420 stroked paths with varied caps, joins, and dashes |
 
 Text rendering depends on fonts installed on the machine.
 The generic family names keep the corpus portable.
 Timing for the text case still measures each binary on the same input.
+On a machine without Arial, Times New Roman and Courier New the generic
+file renders no glyphs at all. Both binaries then drop all 17 text
+elements with layout warnings and the file measures parsing and the
+background rect only.
+The real file names Noto Sans, Noto Serif and Noto Mono instead.
+Pass the bundled test fonts to both binaries so the glyphs render on
+any machine:
+
+```sh
+--cli-arg --skip-system-fonts --cli-arg --use-fonts-dir --cli-arg crates/resvg/tests/fonts
+```
+
+`bench.py` records the CLI args in its results file.
+`bench/glyph_check.py` proves the glyphs rasterize by counting ink
+pixels against the corner background pixel and text characters in the
+SVG. The text front subsection near the end of this file records the
+proof numbers for the measured runs.
 
 ## Reproduce
 

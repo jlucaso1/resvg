@@ -48,7 +48,7 @@ def stripped_size(path, tmpdir):
     return os.path.getsize(dst)
 
 
-def run_once(binary, svg, out_png, timeout_s):
+def run_once(binary, svg, out_png, timeout_s, cli_args=()):
     err_path = out_png + ".stderr"
     start = time.perf_counter_ns()
     pid = os.fork()
@@ -58,7 +58,7 @@ def run_once(binary, svg, out_png, timeout_s):
         devnull = os.open(os.devnull, os.O_RDONLY)
         os.dup2(devnull, 0)
         try:
-            os.execv(binary, [binary, svg, out_png])
+            os.execv(binary, [binary, *cli_args, svg, out_png])
         except OSError:
             os._exit(127)
     deadline = start + int(timeout_s * 1e9)
@@ -203,6 +203,12 @@ def main() -> int:
         help="abort before measuring when the 1 minute load average exceeds this value",
     )
     ap.add_argument("--files", default=None, help="comma separated subset of corpus file names")
+    ap.add_argument(
+        "--cli-arg",
+        action="append",
+        default=[],
+        help="extra argument passed to both binaries before the input path; repeatable",
+    )
     args = ap.parse_args()
 
     lock_path = args.lock_file
@@ -259,12 +265,12 @@ def main() -> int:
             entry = {"category_file": fname, "runs": {"upstream": [], "fork": []}}
             for key, _label, path, _commit in binaries:
                 for _ in range(args.warmup):
-                    run_once(path, svg, os.path.join(tmpdir, f"warm-{key}.png"), args.timeout)
+                    run_once(path, svg, os.path.join(tmpdir, f"warm-{key}.png"), args.timeout, args.cli_arg)
             for rep in range(args.reps):
                 order = binaries if rep % 2 == 0 else list(reversed(binaries))
                 for key, _label, path, _commit in order:
                     out_png = os.path.join(tmpdir, f"{key}-{rep}.png")
-                    sample = run_once(path, svg, out_png, args.timeout)
+                    sample = run_once(path, svg, out_png, args.timeout, args.cli_arg)
                     entry["runs"][key].append(sample)
                     if not sample["ok"]:
                         failures += 1
@@ -288,6 +294,7 @@ def main() -> int:
             "reps": args.reps,
             "warmup": args.warmup,
             "corpus_dir": os.path.abspath(args.corpus),
+            "cli_args": args.cli_arg,
             "results": results["files"],
         }
         with open(os.path.join(args.out, "results.json"), "w", encoding="utf-8") as fh:
@@ -305,6 +312,7 @@ def main() -> int:
             f"Fork commit {bin_info['fork']['commit']}, binary {bin_info['fork']['bytes']} bytes, "
             f"stripped {bin_info['fork']['stripped_bytes']} bytes.",
             f"Reps per file. {args.reps}. Warmup runs excluded. Order alternates per rep.",
+        f"CLI args for both binaries. {args.cli_arg or 'none'}.",
             "",
             "| file | upstream median ms | fork median ms | fork/upstream | upstream RSS KiB | fork RSS KiB |",
             "|---|---|---|---|---|---|",

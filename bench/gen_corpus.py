@@ -138,7 +138,7 @@ def gradient_filter(rng: random.Random) -> str:
     return "\n".join(parts) + "\n"
 
 
-def text_heavy(rng: random.Random) -> str:
+def _text_heavy(rng: random.Random, families) -> str:
     words = [
         "rendering", "vector", "glyph", "shaping", "ligature", "kerning",
         "baseline", "paragraph", "typography", "fallbacks", "raster", "canvas",
@@ -152,7 +152,7 @@ def text_heavy(rng: random.Random) -> str:
     line = 0
     while y < 1020:
         size = (18, 24, 32, 44, 20)[line % 5]
-        family = ("sans-serif", "serif", "monospace", "sans-serif", "serif")[line % 5]
+        family = families[line % 5]
         weight = ' font-weight="bold"' if line % 4 == 0 else ""
         style = ' font-style="italic"' if line % 6 == 0 else ""
         text = " ".join(rng.choice(words) for _ in range(rng.randrange(6, 12)))
@@ -165,11 +165,21 @@ def text_heavy(rng: random.Random) -> str:
         y += size + 34
         line += 1
     parts.append(
-        '<text font-family="sans-serif" font-size="36" fill="#c23b2e">'
+        f'<text font-family="{families[0]}" font-size="36" fill="#c23b2e">'
         '<textPath href="#arc">Curved text along a path exercises shaping and positioning.</textPath></text>'
     )
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
+
+
+def text_heavy(rng: random.Random) -> str:
+    families = ("sans-serif", "serif", "monospace", "sans-serif", "serif")
+    return _text_heavy(rng, families)
+
+
+def text_heavy_real(rng: random.Random) -> str:
+    families = ("Noto Sans", "Noto Serif", "Noto Mono", "Noto Sans", "Noto Serif")
+    return _text_heavy(rng, families)
 
 
 def strokes(rng: random.Random) -> str:
@@ -203,6 +213,7 @@ BUILDERS = [
     ("large-illustration", "large illustration", large_illustration),
     ("gradient-filter", "gradient/filter heavy", gradient_filter),
     ("text-heavy", "text heavy", text_heavy),
+    ("text-heavy-real", "text heavy", text_heavy_real),
     ("strokes", "strokes and dashes", strokes),
 ]
 
