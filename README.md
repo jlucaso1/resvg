@@ -128,6 +128,93 @@ It can be used as a Rust library, as a C library, and as a CLI application to re
 
 The core idea is to make a fast, small, portable SVG library with the goal to support the whole SVG spec.
 
+## Fork changes since upstream
+
+This fork replaces the tiny-skia rendering backend with [risco](https://github.com/jlucaso1/risco) on the CPU. The `resvg` crate now rasterizes through risco batches and surfaces. Paths are flattened and filled with exact per-pixel coverage. Strokes become outlines built in this crate. Gradients, patterns and images are sampled as generic paints at the emitted vertices, with one pixel per quad for pattern and image paint. Group opacity, blend modes, clip paths and masks composite as passes over risco surfaces. Filters still run through filtra on layer buffers, with filter content rendered through the same risco path.
+
+What did not change:
+
+- `usvg` is untouched. SVG parsing, the tree model and text shaping stay upstream. Text still becomes glyph outline paths before rendering, so shaping results do not change.
+- The public API keeps its shape. `render` and `render_node` still take a tiny-skia pixmap and transform, and a new `render_rgba` entry point writes premultiplied RGBA8 bytes directly.
+- tiny-skia stays only at the edges. It provides the pixmap and transform types in the public API, PNG decoding for raster images, PNG encoding in the CLI, and the geometry types inside `usvg`. It no longer rasterizes, strokes, blends or composites SVG content.
+
+Building needs the pinned nightly toolchain in `rust-toolchain.toml`, because the risco `soft` feature uses portable SIMD. The upstream stable MSRV job was replaced by a pinned nightly build in CI.
+
+```sh
+cargo build --release
+cargo test --all --release
+./target/release/resvg input.svg output.png
+```
+
+Known gaps:
+
+- Most anti-aliased edge pixels differ from tiny-skia by small coverage amounts. The visual suite numbers below record this instead of hiding it.
+- Pattern and image fills emit one quad per pixel. Large pattern fills are slower than upstream, and the timing table shows the cost.
+- Blending with Hue, Saturation, Color, Luminosity or PlusLighter uses local W3C compositing over the layer. Risco batch blend modes cover the separable modes only.
+- Masked pixels at very low alpha can differ by one premultiplied step. The suite compares after demultiplication, so a one-step premultiplied difference can look large in straight channels.
+- Miter-clip joins fall back to bevel past the miter limit.
+
+## Comparison with upstream
+
+Numbers in this section were measured on one machine with both CLIs on the same inputs. The machine is an aarch64 Oracle VM with 2 cores and 12 GB of RAM on Linux. Upstream is commit `d08bae066591076d8a77abf5b834ad19b91ea9c2` built with rustc 1.100.1 stable. The fork is built with rustc 1.102.0-nightly from the pinned nightly-2026-11-13 toolchain. Both used the default release profile. The `t3-lock` tool was not installed on this machine, so runs were taken sequentially with no lock held. Timing uses the median of 11 runs per input at width 300. Memory is peak child RSS in KiB. Treat sub-millisecond render times as noisy on a shared 2-core box. A first timing pass gave basic-shapes rendering as 1.04 ms upstream and 0.82 ms for the fork, and the second pass gave 0.51 ms and 0.87 ms. The gradient, pattern, mask and filter inputs kept the same order in both passes.
+
+Binary size:
+
+| build | bytes |
+|---|---|
+| upstream CLI | 5,260,952 |
+| fork CLI | 5,425,152 |
+
+The fork binary is 164,200 bytes larger, about 3.1 percent.
+
+Render time from the CLI `--perf` output, median of 11 runs at width 300:
+
+| input | upstream ms | fork ms |
+|---|---|---|
+| basic shapes | 0.51 | 0.87 |
+| linear gradient, repeat spread | 0.75 | 4.17 |
+| radial gradient, fr 0.7 | 1.42 | 5.03 |
+| pattern with x and y | 1.52 | 7.46 |
+| mask, simple case | 4.12 | 12.98 |
+| filter with mask | 5.24 | 17.84 |
+| text baseline | 0.81 | 1.58 |
+| stroke dash, round caps | 0.94 | 1.60 |
+
+Peak memory stayed near 10.6 MB for both builds on these inputs. The largest readings were 10,640 KiB upstream and 10,676 KiB for the fork, which is within run noise.
+
+To reproduce the timings, build both CLIs in release mode and run each input 11 times per binary, for example:
+
+```sh
+for i in 1 2 3 4 5 6 7 8 9 10 11; do
+  ./resvg --perf -w 300 input.svg out.png
+done
+```
+
+Take the median of the `Rendering:` lines. Read peak RSS from `resource.getrusage` on the child process or from `/usr/bin/time -v` where that tool exists.
+
+Visual fidelity against the upstream reference images. The suite compares straight RGBA pixels and counts a pixel as different when a channel differs by more than 1. Strict mode ignores the fork list in `crates/resvg/tests/integration/known-diffs.txt`:
+
+```sh
+RESVG_STRICT_DIFFS=1 cargo test --release --test integration
+RESVG_DIFFSTAT=1 RESVG_STRICT_DIFFS=1 cargo test --release --test integration
+```
+
+Strict result at the time of writing: 770 passed and 1089 failed out of 1859 tests. With the recorded list applied, CI runs all 1859 tests green, and every test not on the list must match within the same threshold. Per category, strict pass counts are:
+
+| category | passed | failed | total |
+|---|---|---|---|
+| filters | 291 | 127 | 418 |
+| masking | 44 | 68 | 112 |
+| paint-servers | 97 | 74 | 171 |
+| painting | 123 | 203 | 326 |
+| shapes | 45 | 88 | 133 |
+| structure | 154 | 114 | 268 |
+| text | 10 | 406 | 416 |
+
+The remaining 15 tests live in the extra test file. Six of them pass strict. Among the 1089 failing tests, the mean of the per-test mean channel differences is 0.357 and the median is 0.187. In 945 failing tests the mean difference is at most 0.5. In 1062 it is at most 2. Text is the weakest category by pass count and one of the smallest by mean difference, at 0.197. Masking has the largest mean differences, led by recursive mask cases.
+
+One small example. A 300 by 300 SVG with a rectangle, a circle, a translucent triangle and a stroked line renders to a PNG with sha256 `3ab6c137fc516e741d41b645ad4115286467046383536a5252cb7560cc060ea1` upstream and `dfeb82a0c2f49bc50ccc1fdabbe3f0e164fa8f3019dc4dbddba1bdb924f2bc90` from the fork. Of 90,000 pixels, 898 differ by more than one step in some channel. The mean of the largest channel difference per pixel is 0.227. The largest straight-channel difference is 255 at pixels with alpha at most 2, where the premultiplied values differ by one step.
+
 ## Features
 
 ### Designed for edge-cases
