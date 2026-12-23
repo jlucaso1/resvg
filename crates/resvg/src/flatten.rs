@@ -11,10 +11,10 @@ pub struct Subpath {
     pub closed: bool,
 }
 
-fn quantize(v: f64) -> i64 {
-    // Truncate to 1/256 pixel, as tiny-skia does when it scales
-    // device coordinates by 256 into fixed point.
-    (v * 256.0) as i64
+fn quantize(v: f64, scale: f64) -> i64 {
+    // Truncate to fixed point, as tiny-skia does when it scales
+    // device coordinates by 256 (antialiased) or 64 (crisp).
+    (v * scale) as i64
 }
 
 fn cheap_distance(dx: i64, dy: i64) -> i64 {
@@ -47,10 +47,16 @@ fn cubic_delta(a: i64, b: i64, c: i64, d: i64) -> i64 {
 /// Subdivide one y-monotonic quadratic piece by forward
 /// differences, following tiny-skia QuadraticEdge. Returns scaled
 /// points in the piece direction, starting with the first point.
-fn quad_piece(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Vec<(i64, i64)> {
-    let (mut x0, mut y0) = (quantize(p0.0), quantize(p0.1));
-    let (x1, y1) = (quantize(p1.0), quantize(p1.1));
-    let (mut x2, mut y2) = (quantize(p2.0), quantize(p2.1));
+fn quad_piece(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p2: (f64, f64),
+    scale: f64,
+    shift_aa: i32,
+) -> Vec<(i64, i64)> {
+    let (mut x0, mut y0) = (quantize(p0.0, scale), quantize(p0.1, scale));
+    let (x1, y1) = (quantize(p1.0, scale), quantize(p1.1, scale));
+    let (mut x2, mut y2) = (quantize(p2.0, scale), quantize(p2.1, scale));
     let swapped = y0 > y2;
     if swapped {
         std::mem::swap(&mut x0, &mut x2);
@@ -58,7 +64,7 @@ fn quad_piece(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Vec<(i64, i64)>
     }
     let dx = ((x1 << 1) - x0 - x2) >> 2;
     let dy = ((y1 << 1) - y0 - y2) >> 2;
-    let mut shift = diff_to_shift(dx, dy, 2);
+    let mut shift = diff_to_shift(dx, dy, shift_aa);
     if shift < 1 {
         shift = 1;
     } else if shift > 6 {
@@ -107,11 +113,17 @@ fn quad_piece(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Vec<(i64, i64)>
 /// Subdivide one y-monotonic cubic piece by forward differences,
 /// following tiny-skia CubicEdge. Returns scaled points in the
 /// piece direction, starting with the first point.
-fn cubic_piece(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> Vec<(i64, i64)> {
-    let (mut x0, mut y0) = (quantize(p0.0), quantize(p0.1));
-    let (mut x1, mut y1) = (quantize(p1.0), quantize(p1.1));
-    let (mut x2, mut y2) = (quantize(p2.0), quantize(p2.1));
-    let (mut x3, mut y3) = (quantize(p3.0), quantize(p3.1));
+fn cubic_piece(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p2: (f64, f64),
+    p3: (f64, f64),
+    scale: f64,
+) -> Vec<(i64, i64)> {
+    let (mut x0, mut y0) = (quantize(p0.0, scale), quantize(p0.1, scale));
+    let (mut x1, mut y1) = (quantize(p1.0, scale), quantize(p1.1, scale));
+    let (mut x2, mut y2) = (quantize(p2.0, scale), quantize(p2.1, scale));
+    let (mut x3, mut y3) = (quantize(p3.0, scale), quantize(p3.1, scale));
     let swapped = y0 > y3;
     if swapped {
         std::mem::swap(&mut x0, &mut x3);
@@ -217,8 +229,11 @@ fn split_cubic_at(
 
 /// Flatten a path for filling, subdividing curves the way the
 /// tiny-skia scan converter does. Points are scaled integers
-/// divided by 256, returned as f64 device coordinates.
-pub fn flatten_path_tiny(path: &usvg::geom::path::Path, ts: Affine) -> Vec<Subpath> {
+/// divided by 256 (antialiased) or 64 (crisp), returned as
+/// f64 device coordinates.
+pub fn flatten_path_tiny(path: &usvg::geom::path::Path, ts: Affine, aa: bool) -> Vec<Subpath> {
+    let scale: f64 = if aa { 256.0 } else { 64.0 };
+    let shift_aa: i32 = if aa { 2 } else { 0 };
     // Map through the transform in f32, as the old backend's
     // path transform did, so device points quantize to the
     // same 1/256 units.
@@ -238,7 +253,7 @@ pub fn flatten_path_tiny(path: &usvg::geom::path::Path, ts: Affine) -> Vec<Subpa
     };
     let to_f64 = |pts: &[(i64, i64)]| -> Vec<(f64, f64)> {
         pts.iter()
-            .map(|&(x, y)| (x as f64 / 256.0, y as f64 / 256.0))
+            .map(|&(x, y)| (x as f64 / scale, y as f64 / scale))
             .collect()
     };
 
@@ -294,7 +309,7 @@ pub fn flatten_path_tiny(path: &usvg::geom::path::Path, ts: Affine) -> Vec<Subpa
                     pieces.push((pos, c, end));
                 }
                 for (a, b, d) in pieces {
-                    for q in to_f64(&quad_piece(a, b, d)) {
+                    for q in to_f64(&quad_piece(a, b, d, scale, shift_aa)) {
                         push_point(&mut cur, q);
                     }
                 }
@@ -349,7 +364,7 @@ pub fn flatten_path_tiny(path: &usvg::geom::path::Path, ts: Affine) -> Vec<Subpa
                     pieces.push(rest);
                 }
                 for (a, b, cc, d) in pieces {
-                    for q in to_f64(&cubic_piece(a, b, cc, d)) {
+                    for q in to_f64(&cubic_piece(a, b, cc, d, scale)) {
                         push_point(&mut cur, q);
                     }
                 }
@@ -385,7 +400,7 @@ mod tests {
 
     #[test]
     fn tiny_quad_subdivides_on_grid() {
-        let subs = flatten_path_tiny(&path(), Affine::IDENTITY);
+        let subs = flatten_path_tiny(&path(), Affine::IDENTITY, true);
         assert_eq!(subs.len(), 1);
         assert!(subs[0].closed);
         let ymax = subs[0].points.iter().map(|p| p.1).fold(f64::MIN, f64::max);

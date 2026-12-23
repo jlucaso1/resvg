@@ -44,8 +44,8 @@ pub fn fill_path(
     let paint = build_paint(fill.paint(), fill.opacity(), transform, ctx)?;
 
     let ts = Affine::from_transform(transform);
-    let polys = flatten_path_tiny(path.data(), ts);
     let aa = path.rendering_mode().use_shape_antialiasing();
+    let polys = flatten_path_tiny(path.data(), ts, aa);
 
     draw_polygons(surface, &polys, fill.rule(), aa, false, &paint);
     Some(())
@@ -115,7 +115,7 @@ fn stroke_path(
         res_scale,
         dash,
     )?;
-    let polys = flatten_path_tiny(&outline, ts);
+    let polys = flatten_path_tiny(&outline, ts, aa);
     draw_polygons(
         surface,
         &polys,
