@@ -134,6 +134,100 @@ fn emit_span(batch: &mut risco::Batch, paint: &Paint, x0: i32, x1: i32, y: i32) 
     }
 }
 
+/// Destination for covered pixels from the coverage sweep.
+///
+/// `span` covers a run of fully covered pixels in one row.
+/// `pixel` covers one partially covered pixel, with `coverage`
+/// in `(0, 1)`.
+trait FillSink {
+    fn span(&mut self, x0: i32, x1: i32, y: i32);
+    fn pixel(&mut self, x: i32, y: i32, coverage: f64);
+}
+
+/// Fill sink that emits quads into a risco batch. Vertex colours
+/// carry the paint, so this suits paints that are flat or affine
+/// over a quad (solid colours and gradients).
+struct BatchSink<'a> {
+    batch: &'a mut risco::Batch,
+    paint: &'a Paint,
+}
+
+impl FillSink for BatchSink<'_> {
+    fn span(&mut self, x0: i32, x1: i32, y: i32) {
+        emit_span(self.batch, self.paint, x0, x1, y);
+    }
+
+    fn pixel(&mut self, x: i32, y: i32, coverage: f64) {
+        emit_quad(self.batch, self.paint, x, x + 1, y, coverage, false);
+    }
+}
+
+/// Blend one straight sample over a premultiplied destination
+/// pixel, source-over, with the sample alpha scaled by coverage.
+/// Alpha scaling rounds to a byte first, matching the batch path.
+fn blend_sampled(dst: &mut [u8], sample: [u8; 4], coverage: f64) {
+    let sa = (f64::from(sample[3]) * coverage).round().clamp(0.0, 255.0);
+    if sa <= 0.0 {
+        return;
+    }
+    if sa >= 255.0 {
+        dst[0] = sample[0];
+        dst[1] = sample[1];
+        dst[2] = sample[2];
+        dst[3] = 255;
+        return;
+    }
+    let rest = 1.0 - sa / 255.0;
+    for c in 0..3 {
+        let v = f64::from(sample[c]) * (sa / 255.0) + f64::from(dst[c]) * rest;
+        dst[c] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    let a = sa + f64::from(dst[3]) * rest;
+    dst[3] = a.round().clamp(0.0, 255.0) as u8;
+}
+
+/// Fill sink for sampled paints (patterns and images). Each
+/// covered pixel samples the paint at its centre and blends into
+/// the premultiplied target bytes directly. No per-pixel geometry
+/// is built, so memory stays flat for large fills while tiling,
+/// filtering and transforms keep the paint's own sampling rules.
+struct SampledSink<'a> {
+    paint: &'a Paint,
+    data: &'a mut [u8],
+    width: u32,
+}
+
+impl SampledSink<'_> {
+    fn put(&mut self, x: i32, y: i32, coverage: f64) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let idx = (y as usize)
+            .checked_mul(self.width as usize)
+            .and_then(|row| row.checked_add(x as usize))
+            .and_then(|px| px.checked_mul(4));
+        let Some(idx) = idx else { return };
+        if idx + 4 > self.data.len() {
+            return;
+        }
+        let sample = self.paint.sample_device(x as f64 + 0.5, y as f64 + 0.5);
+        let data = &mut self.data[idx..idx + 4];
+        blend_sampled(data, sample, coverage);
+    }
+}
+
+impl FillSink for SampledSink<'_> {
+    fn span(&mut self, x0: i32, x1: i32, y: i32) {
+        for x in x0..x1 {
+            self.put(x, y, 1.0);
+        }
+    }
+
+    fn pixel(&mut self, x: i32, y: i32, coverage: f64) {
+        self.put(x, y, coverage);
+    }
+}
+
 /// Fill flattened polygons into a risco batch.
 ///
 /// Coverage is the exact area of polygon intersect pixel square,
@@ -147,6 +241,35 @@ pub fn fill_polygons(
     width: u32,
     height: u32,
     paint: &Paint,
+) {
+    let mut sink = BatchSink { batch, paint };
+    sweep(polys, rule, aa, width, height, &mut sink);
+}
+
+/// Fill flattened polygons with a sampled paint (pattern or image)
+/// straight into premultiplied target bytes, source-over. Coverage
+/// and sampling match `fill_polygons`. The target must hold at
+/// least `width * height * 4` bytes.
+pub fn fill_polygons_sampled(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    aa: bool,
+    paint: &Paint,
+) {
+    let mut sink = SampledSink { paint, data, width };
+    sweep(polys, rule, aa, width, height, &mut sink);
+}
+
+fn sweep<S: FillSink>(
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    aa: bool,
+    width: u32,
+    height: u32,
+    sink: &mut S,
 ) {
     if width == 0 || height == 0 {
         return;
@@ -240,7 +363,7 @@ pub fn fill_polygons(
                 let px0 = ((lo - 0.5).ceil() as i32).max(col0);
                 let px1 = ((hi - 0.5).ceil() as i32).min(col1);
                 if px1 > px0 {
-                    emit_span(batch, paint, px0, px1, row);
+                    sink.span(px0, px1, row);
                 }
             }
             continue;
@@ -328,7 +451,7 @@ pub fn fill_polygons(
                 continue;
             }
             if c < 0.999999 {
-                emit_quad(batch, paint, x, x + 1, row, c, false);
+                sink.pixel(x, row, c);
                 x += 1;
                 continue;
             }
@@ -336,7 +459,7 @@ pub fn fill_polygons(
             while x < col1 && coverage[(x - col0) as usize] >= 0.999999 {
                 x += 1;
             }
-            emit_span(batch, paint, run_start, x, row);
+            sink.span(run_start, x, row);
         }
     }
 }
@@ -463,5 +586,193 @@ mod tests {
         );
         // Same orientation winding fills the hole under NonZero.
         assert_eq!(t2.pixel(5, 5), Some([255, 0, 0, 255]));
+    }
+
+    fn tile(data: &[u8], width: u32, height: u32) -> crate::paint::Tile {
+        crate::paint::Tile {
+            data: data.to_vec(),
+            width,
+            height,
+        }
+    }
+
+    fn sampled(
+        polys: &[Subpath],
+        aa: bool,
+        w: u32,
+        h: u32,
+        paint: &Paint,
+        clear_premult: [u8; 4],
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for px in data.chunks_exact_mut(4) {
+            px.copy_from_slice(&clear_premult);
+        }
+        fill_polygons_sampled(&mut data, w, h, polys, usvg::FillRule::NonZero, aa, paint);
+        data
+    }
+
+    fn px(data: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        data[i..i + 4].try_into().unwrap()
+    }
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Subpath> {
+        vec![Subpath {
+            points: vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+            closed: true,
+        }]
+    }
+
+    #[test]
+    fn sampled_pattern_tiles_wrap_and_keep_transparent_texels() {
+        use crate::affine::Affine;
+        use crate::paint::Sampling;
+        // 2 by 2: red, transparent / green, half blue.
+        let data = [255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 128];
+        let paint = Paint::Pattern {
+            tile: tile(&data, 2, 2),
+            inv: Affine::IDENTITY,
+            opacity: 1.0,
+            sampling: Sampling::Nearest,
+        };
+        let out = sampled(&rect(0.0, 0.0, 6.0, 4.0), true, 6, 4, &paint, [0, 0, 0, 0]);
+        assert_eq!(px(&out, 6, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(px(&out, 6, 1, 0), [0, 0, 0, 0]);
+        assert_eq!(px(&out, 6, 0, 1), [0, 255, 0, 255]);
+        assert_eq!(px(&out, 6, 1, 1), [0, 0, 128, 128]);
+        // Wrap repeats the tile in both axes.
+        assert_eq!(px(&out, 6, 2, 0), [255, 0, 0, 255]);
+        assert_eq!(px(&out, 6, 3, 3), [0, 0, 128, 128]);
+    }
+
+    #[test]
+    fn sampled_pattern_opacity_scales_alpha() {
+        use crate::affine::Affine;
+        use crate::paint::Sampling;
+        let paint = Paint::Pattern {
+            tile: tile(&[255, 0, 0, 200], 1, 1),
+            inv: Affine::IDENTITY,
+            opacity: 0.5,
+            sampling: Sampling::Nearest,
+        };
+        let out = sampled(&rect(0.0, 0.0, 2.0, 1.0), true, 2, 1, &paint, [0, 0, 0, 0]);
+        assert_eq!(px(&out, 2, 0, 0), [100, 0, 0, 100]);
+    }
+
+    #[test]
+    fn sampled_image_bilinear_upscale() {
+        use crate::affine::Affine;
+        use crate::paint::Sampling;
+        let paint = Paint::Image {
+            tile: tile(&[0, 0, 0, 255, 255, 255, 255, 255], 2, 1),
+            inv: Affine {
+                a: 0.5,
+                b: 0.0,
+                c: 0.0,
+                d: 0.5,
+                e: 0.0,
+                f: 0.0,
+            },
+            sampling: Sampling::Bilinear,
+        };
+        let out = sampled(&rect(0.0, 0.0, 4.0, 1.0), false, 4, 1, &paint, [0, 0, 0, 0]);
+        let reds: Vec<u8> = (0..4).map(|x| px(&out, 4, x, 0)[0]).collect();
+        assert_eq!(reds, [0, 64, 191, 255]);
+    }
+
+    #[test]
+    fn sampled_transform_rotates_the_tile() {
+        use crate::affine::Affine;
+        use crate::paint::Sampling;
+        // Device (x, y) maps to tile (y, x).
+        let paint = Paint::Pattern {
+            tile: tile(&[0, 0, 0, 255, 255, 255, 255, 255], 2, 1),
+            inv: Affine {
+                a: 0.0,
+                b: 1.0,
+                c: 1.0,
+                d: 0.0,
+                e: 0.0,
+                f: 0.0,
+            },
+            opacity: 1.0,
+            sampling: Sampling::Nearest,
+        };
+        let out = sampled(&rect(0.0, 0.0, 2.0, 4.0), true, 2, 4, &paint, [0, 0, 0, 0]);
+        assert_eq!(px(&out, 2, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(px(&out, 2, 0, 1), [255, 255, 255, 255]);
+        assert_eq!(px(&out, 2, 1, 0), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn sampled_partial_coverage_blends_over_destination() {
+        use crate::affine::Affine;
+        use crate::paint::Sampling;
+        let paint = Paint::Pattern {
+            tile: tile(&[255, 0, 0, 255], 1, 1),
+            inv: Affine::IDENTITY,
+            opacity: 1.0,
+            sampling: Sampling::Nearest,
+        };
+        let out = sampled(
+            &rect(2.5, 0.0, 6.0, 2.0),
+            true,
+            8,
+            2,
+            &paint,
+            [0, 0, 255, 255],
+        );
+        assert_eq!(px(&out, 8, 2, 1), [128, 0, 127, 255]);
+        assert_eq!(px(&out, 8, 3, 1), [255, 0, 0, 255]);
+        assert_eq!(px(&out, 8, 1, 1), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn sampled_fill_matches_batch_fill_within_one_step() {
+        use crate::affine::Affine;
+        use crate::paint::Sampling;
+        let data = [
+            200, 30, 40, 128, 20, 180, 60, 255, 0, 0, 0, 0, 30, 60, 200, 90, 240, 220, 20, 255, 10,
+            10, 10, 64,
+        ];
+        let paint = Paint::Pattern {
+            tile: tile(&data, 3, 2),
+            inv: Affine {
+                a: 0.75,
+                b: 0.125,
+                c: -0.25,
+                d: 0.625,
+                e: 1.5,
+                f: -0.5,
+            },
+            opacity: 0.9,
+            sampling: Sampling::Bilinear,
+        };
+        let polys = vec![Subpath {
+            points: vec![(1.5, 1.5), (11.0, 2.0), (9.0, 10.0), (2.0, 9.0)],
+            closed: true,
+        }];
+        let (w, h) = (14, 12);
+        let mut batch = risco::Batch::default();
+        fill_polygons(
+            &mut batch,
+            &polys,
+            usvg::FillRule::NonZero,
+            true,
+            w,
+            h,
+            &paint,
+        );
+        let mut target = risco::Offscreen::new(w, h).unwrap();
+        target.clear([10, 20, 30, 255]);
+        target.draw_batch(&batch);
+        let want = target.pixels().to_vec();
+        // Premultiplied storage of the same clear colour.
+        let got = sampled(&polys, true, w, h, &paint, [10, 20, 30, 255]);
+        assert_eq!(want.len(), got.len());
+        for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
+            assert!(a.abs_diff(*b) <= 1, "byte {i}: batch {a}, sampled {b}");
+        }
     }
 }

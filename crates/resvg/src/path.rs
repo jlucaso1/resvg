@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::affine::Affine;
+use crate::flatten::Subpath;
 use crate::flatten::flatten_path;
 use crate::paint::{Paint, Spread, Stop, Tile};
-use crate::raster::fill_polygons;
+use crate::raster::{fill_polygons, fill_polygons_sampled};
 use crate::render::Context;
 use crate::stroke::{StrokeParams, stroke_to_polygons};
 use crate::surface::{Layer, Surface};
@@ -47,17 +48,7 @@ pub fn fill_path(
     let polys = flatten_path(path.data(), ts, FLATTEN_TOLERANCE);
     let aa = path.rendering_mode().use_shape_antialiasing();
 
-    let mut batch = risco::Batch::default();
-    fill_polygons(
-        &mut batch,
-        &polys,
-        fill.rule(),
-        aa,
-        surface.width(),
-        surface.height(),
-        &paint,
-    );
-    surface.draw_batch(&batch);
+    draw_polygons(surface, &polys, fill.rule(), aa, &paint);
     Some(())
 }
 
@@ -96,18 +87,36 @@ fn stroke_path(
         .collect();
     let aa = path.rendering_mode().use_shape_antialiasing();
 
+    draw_polygons(surface, &device_polys, usvg::FillRule::NonZero, aa, &paint);
+    Some(())
+}
+
+/// Draw flattened polygons with one paint. Sampled paints
+/// (patterns and images) blend per pixel into the surface.
+/// Other paints emit a batch with vertex colours.
+fn draw_polygons(
+    surface: &mut Surface<'_>,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    aa: bool,
+    paint: &Paint,
+) {
+    if paint.is_sampled() {
+        let (width, height) = (surface.width(), surface.height());
+        fill_polygons_sampled(surface.data_mut(), width, height, polys, rule, aa, paint);
+        return;
+    }
     let mut batch = risco::Batch::default();
     fill_polygons(
         &mut batch,
-        &device_polys,
-        usvg::FillRule::NonZero,
+        polys,
+        rule,
         aa,
         surface.width(),
         surface.height(),
-        &paint,
+        paint,
     );
     surface.draw_batch(&batch);
-    Some(())
 }
 
 fn spread_of(m: usvg::SpreadMethod) -> Spread {

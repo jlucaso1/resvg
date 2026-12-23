@@ -54,7 +54,7 @@ mod raster_images {
     use crate::affine::Affine;
     use crate::flatten::Subpath;
     use crate::paint::{Paint, Sampling, Tile};
-    use crate::raster::fill_polygons;
+    use crate::raster::fill_polygons_sampled;
     use crate::surface::Surface;
     use std::io::Cursor;
     use usvg::ImageRendering;
@@ -186,17 +186,16 @@ mod raster_images {
             inv,
             sampling,
         };
-        let mut batch = risco::Batch::default();
-        fill_polygons(
-            &mut batch,
+        let (width, height) = (surface.width(), surface.height());
+        fill_polygons_sampled(
+            surface.data_mut(),
+            width,
+            height,
             &[device_rect],
             usvg::FillRule::NonZero,
             false,
-            surface.width(),
-            surface.height(),
             &paint,
         );
-        surface.draw_batch(&batch);
         Some(())
     }
 }

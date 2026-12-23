@@ -336,9 +336,11 @@ pub enum Paint {
 }
 
 impl Paint {
-    /// Longest interior span emitted for one quad. Solid paint
-    /// spans whole runs. Pattern and image paint sample one pixel
-    /// at a time with a flat colour.
+    /// Longest interior span emitted for one quad on the batch
+    /// path. Solid paint spans whole runs. Pattern and image
+    /// paint take the sampled fill path instead (see
+    /// `is_sampled`); the batch fallback keeps one pixel per
+    /// quad with a flat colour.
     pub fn chunk(&self) -> usize {
         match self {
             Paint::Solid(_) => usize::MAX,
@@ -349,6 +351,14 @@ impl Paint {
     }
 
     pub fn center_flat(&self) -> bool {
+        matches!(self, Paint::Pattern { .. } | Paint::Image { .. })
+    }
+
+    /// True for paints whose colour is a sampled texel. These fills
+    /// are drawn by sampling the paint at each covered pixel centre
+    /// and blending into the target (see `raster::fill_polygons_sampled`),
+    /// so their cost and memory stay independent of the filled area.
+    pub fn is_sampled(&self) -> bool {
         matches!(self, Paint::Pattern { .. } | Paint::Image { .. })
     }
 
