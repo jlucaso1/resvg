@@ -59,6 +59,17 @@ mod raster_images {
     use std::io::Cursor;
     use usvg::ImageRendering;
 
+    fn premultiply_rgba(data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        for px in out.chunks_exact_mut(4) {
+            let a = f64::from(px[3]) / 255.0;
+            for c in &mut px[..3] {
+                *c = (f64::from(*c) * a + 0.5) as u8;
+            }
+        }
+        out
+    }
+
     fn decode_raster(image: &usvg::ImageKind) -> Option<Tile> {
         match image {
             usvg::ImageKind::SVG(_) => None,
@@ -120,7 +131,7 @@ mod raster_images {
         let first_frame = decoder.read_next_frame().ok()??;
 
         Some(Tile {
-            data: first_frame.buffer.to_vec(),
+            data: premultiply_rgba(&first_frame.buffer),
             width: u32::from(first_frame.width),
             height: u32::from(first_frame.height),
         })
@@ -133,7 +144,7 @@ mod raster_images {
             let mut buf = vec![0; decoder.output_buffer_size()?];
             decoder.read_image(&mut buf).ok()?;
             Some(Tile {
-                data: buf,
+                data: premultiply_rgba(&buf),
                 width: w,
                 height: h,
             })

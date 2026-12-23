@@ -105,9 +105,10 @@ fn stroke_path(
     Some(())
 }
 
-/// Draw flattened polygons with one paint. Sampled paints
-/// (patterns and images) blend per pixel into the surface.
-/// Other paints emit a batch with vertex colours.
+/// Draw flattened polygons with one paint. Gradients, patterns
+/// and images sample in premultiplied float and blend per pixel
+/// into the surface. Solid paint emits a batch with vertex
+/// colours.
 fn draw_polygons(
     surface: &mut Surface<'_>,
     polys: &[Subpath],
@@ -116,10 +117,22 @@ fn draw_polygons(
     exact: bool,
     paint: &Paint,
 ) {
-    if paint.is_sampled() {
+    if paint.is_sampled()
+        || matches!(paint, Paint::Linear { .. } | Paint::Radial { .. })
+    {
         let (width, height) = (surface.width(), surface.height());
         if exact {
             fill_polygons_sampled_exact(surface.data_mut(), width, height, polys, rule, paint);
+        } else if paint.is_lowp_gradient() {
+            crate::raster::fill_polygons_lowp(
+                surface.data_mut(),
+                width,
+                height,
+                polys,
+                rule,
+                aa,
+                paint,
+            );
         } else {
             fill_polygons_sampled(surface.data_mut(), width, height, polys, rule, aa, paint);
         }

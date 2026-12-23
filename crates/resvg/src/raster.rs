@@ -162,28 +162,20 @@ impl FillSink for BatchSink<'_> {
     }
 }
 
-/// Blend one straight sample over a premultiplied destination
-/// pixel, source-over, with the sample alpha scaled by coverage.
-/// Alpha scaling rounds to a byte first, matching the batch path.
-fn blend_sampled(dst: &mut [u8], sample: [u8; 4], coverage: f64) {
-    let sa = (f64::from(sample[3]) * coverage).round().clamp(0.0, 255.0);
+/// Blend one premultiplied float sample (0..255 units) over a
+/// premultiplied destination pixel, source-over, with the
+/// sample scaled by coverage. Rounding happens once, on store,
+/// as in the old backend pipeline.
+fn blend_sampled(dst: &mut [u8], sample: [f64; 4], coverage: f64) {
+    let sa = sample[3] * coverage;
     if sa <= 0.0 {
         return;
     }
-    if sa >= 255.0 {
-        dst[0] = sample[0];
-        dst[1] = sample[1];
-        dst[2] = sample[2];
-        dst[3] = 255;
-        return;
-    }
     let rest = 1.0 - sa / 255.0;
-    for c in 0..3 {
-        let v = f64::from(sample[c]) * (sa / 255.0) + f64::from(dst[c]) * rest;
+    for c in 0..4 {
+        let v = sample[c] * coverage + f64::from(dst[c]) * rest;
         dst[c] = v.round().clamp(0.0, 255.0) as u8;
     }
-    let a = sa + f64::from(dst[3]) * rest;
-    dst[3] = a.round().clamp(0.0, 255.0) as u8;
 }
 
 /// Fill sink for sampled paints (patterns and images). Each
@@ -210,7 +202,7 @@ impl SampledSink<'_> {
         if idx + 4 > self.data.len() {
             return;
         }
-        let sample = self.paint.sample_device(x as f64 + 0.5, y as f64 + 0.5);
+        let sample = self.paint.sample_premult(x as f64 + 0.5, y as f64 + 0.5);
         let data = &mut self.data[idx..idx + 4];
         blend_sampled(data, sample, coverage);
     }
@@ -225,6 +217,78 @@ impl FillSink for SampledSink<'_> {
 
     fn pixel(&mut self, x: i32, y: i32, coverage: f64) {
         self.put(x, y, coverage);
+    }
+}
+
+/// Low-precision pipeline arithmetic, matching the old
+/// backend's u16 stages: gradient colours round to bytes, then
+/// premultiply, coverage scaling and source-over all use
+/// div255(v) = (v + 255) >> 8 on u16 products.
+fn div255(v: u32) -> u32 {
+    (v + 255) >> 8
+}
+
+struct LowpSink<'a> {
+    paint: &'a Paint,
+    data: &'a mut [u8],
+    width: u32,
+    opaque: bool,
+}
+
+impl LowpSink<'_> {
+    fn put(&mut self, x: i32, y: i32, coverage_byte: u32) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let idx = (y as usize)
+            .checked_mul(self.width as usize)
+            .and_then(|row| row.checked_add(x as usize))
+            .and_then(|px| px.checked_mul(4));
+        let Some(idx) = idx else { return };
+        if idx + 4 > self.data.len() {
+            return;
+        }
+        let c = self
+            .paint
+            .sample_straight_float(x as f64 + 0.5, y as f64 + 0.5);
+        let to_byte = |v: f64| v.round().clamp(0.0, 255.0) as u32;
+        let cov = coverage_byte.min(255);
+        let data = &mut self.data[idx..idx + 4];
+        if self.opaque {
+            // Opaque gradients take the lerp coverage path in
+            // the old backend: div255(dst * inv(cov) + src * cov).
+            let rest = 255 - cov;
+            for channel in 0..3 {
+                let out = div255(u32::from(data[channel]) * rest + to_byte(c[channel]) * cov);
+                data[channel] = out.min(255) as u8;
+            }
+            let out_a = div255(u32::from(data[3]) * rest + 255 * cov);
+            data[3] = out_a.min(255) as u8;
+            return;
+        }
+        let ab = to_byte(c[3]);
+        let sa = div255(ab * cov);
+        let rest = 255 - sa;
+        for channel in 0..3 {
+            let p = div255(div255(to_byte(c[channel]) * ab) * cov);
+            let out = p + div255(u32::from(data[channel]) * rest);
+            data[channel] = out.min(255) as u8;
+        }
+        let out_a = sa + div255(u32::from(data[3]) * rest);
+        data[3] = out_a.min(255) as u8;
+    }
+}
+
+impl FillSink for LowpSink<'_> {
+    fn span(&mut self, x0: i32, x1: i32, y: i32) {
+        for x in x0..x1 {
+            self.put(x, y, 255);
+        }
+    }
+
+    fn pixel(&mut self, x: i32, y: i32, coverage: f64) {
+        let cov = (coverage * 255.0).round().clamp(0.0, 255.0) as u32;
+        self.put(x, y, cov);
     }
 }
 
@@ -451,6 +515,32 @@ pub fn fill_polygons_sampled(
     paint: &Paint,
 ) {
     let mut sink = SampledSink { paint, data, width };
+    let mode = if aa {
+        FillMode::Super
+    } else {
+        FillMode::Center
+    };
+    sweep(polys, rule, mode, width, height, &mut sink);
+}
+
+/// Fill with a low-precision gradient paint straight into
+/// premultiplied target bytes, source-over. Coverage and
+/// sampling match `fill_polygons`.
+pub fn fill_polygons_lowp(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    aa: bool,
+    paint: &Paint,
+) {
+    let mut sink = LowpSink {
+        paint,
+        data,
+        width,
+        opaque: paint.is_opaque_gradient(),
+    };
     let mode = if aa {
         FillMode::Super
     } else {
@@ -850,8 +940,8 @@ mod tests {
     fn sampled_pattern_tiles_wrap_and_keep_transparent_texels() {
         use crate::affine::Affine;
         use crate::paint::Sampling;
-        // 2 by 2: red, transparent / green, half blue.
-        let data = [255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 128];
+        // 2 by 2 premultiplied: red, transparent / green, half blue.
+        let data = [255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 128, 128];
         let paint = Paint::Pattern {
             tile: tile(&data, 2, 2),
             inv: Affine::IDENTITY,
@@ -873,7 +963,7 @@ mod tests {
         use crate::affine::Affine;
         use crate::paint::Sampling;
         let paint = Paint::Pattern {
-            tile: tile(&[255, 0, 0, 200], 1, 1),
+            tile: tile(&[200, 0, 0, 200], 1, 1),
             inv: Affine::IDENTITY,
             opacity: 0.5,
             sampling: Sampling::Nearest,
@@ -955,7 +1045,7 @@ mod tests {
         use crate::affine::Affine;
         use crate::paint::Sampling;
         let data = [
-            200, 30, 40, 128, 20, 180, 60, 255, 0, 0, 0, 0, 30, 60, 200, 90, 240, 220, 20, 255, 10,
+            100, 15, 20, 128, 20, 180, 60, 255, 0, 0, 0, 0, 12, 35, 71, 90, 240, 220, 20, 255, 10,
             10, 10, 64,
         ];
         let paint = Paint::Pattern {

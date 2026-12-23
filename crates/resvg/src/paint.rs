@@ -3,7 +3,10 @@
 
 use crate::affine::Affine;
 
-/// Straight RGBA bytes for one tile: a pattern tile or a decoded image.
+/// Premultiplied RGBA bytes for one tile: a pattern tile or a
+/// decoded image. Texels stay premultiplied, as in the old
+/// backend's pixmaps, so sampling never rounds through a
+/// straight representation.
 pub struct Tile {
     pub data: Vec<u8>,
     pub width: u32,
@@ -12,19 +15,8 @@ pub struct Tile {
 
 impl Tile {
     pub fn from_premultiplied(data: &[u8], width: u32, height: u32) -> Self {
-        let mut out = Vec::with_capacity(data.len());
-        for px in data.chunks_exact(4) {
-            let a = px[3];
-            if a == 255 || a == 0 {
-                out.extend_from_slice(px);
-            } else {
-                let a16 = u16::from(a);
-                let un = |c: u8| ((u16::from(c) * 255 + a16 / 2) / a16).min(255) as u8;
-                out.extend_from_slice(&[un(px[0]), un(px[1]), un(px[2]), a]);
-            }
-        }
         Self {
-            data: out,
+            data: data.to_vec(),
             width,
             height,
         }
@@ -46,13 +38,13 @@ impl Tile {
         ]
     }
 
-    fn sample_nearest(&self, x: f64, y: f64, wrap: bool) -> [u8; 4] {
-        let t = self.texel(x.floor() as i64, y.floor() as i64, wrap);
-        [t[0] as u8, t[1] as u8, t[2] as u8, t[3] as u8]
+    fn sample_nearest(&self, x: f64, y: f64, wrap: bool) -> [f64; 4] {
+        self.texel(x.floor() as i64, y.floor() as i64, wrap)
     }
 
-    fn sample_bilinear(&self, x: f64, y: f64, wrap: bool) -> [u8; 4] {
-        // Texel centres sit at i + 0.5.
+    fn sample_bilinear(&self, x: f64, y: f64, wrap: bool) -> [f64; 4] {
+        // Texel centres sit at i + 0.5. Mixing happens in
+        // premultiplied space, as in the old backend sampler.
         let u = x - 0.5;
         let v = y - 0.5;
         let x0 = u.floor();
@@ -68,11 +60,10 @@ impl Tile {
             self.texel(x0 + 1, y0 + 1, wrap),
             fx,
         );
-        let premult = mix(top, bot, fy);
-        unpremultiply(premult)
+        mix(top, bot, fy)
     }
 
-    fn sample_bicubic(&self, x: f64, y: f64, wrap: bool) -> [u8; 4] {
+    fn sample_bicubic(&self, x: f64, y: f64, wrap: bool) -> [f64; 4] {
         // The cubic filter the old backend used for its bicubic
         // quality: weights over texels -1, 0, +1, +2 around the
         // sample, evaluated in premultiplied space. The near
@@ -94,15 +85,12 @@ impl Tile {
             for i in 0..4i64 {
                 let wgt = wx[i as usize] * wy[j as usize];
                 let t = self.texel(x0 - 1 + i, y0 - 1 + j, wrap);
-                // To premultiplied: rgb * a / 255.
-                let a = t[3] / 255.0;
-                acc[0] += wgt * t[0] * a;
-                acc[1] += wgt * t[1] * a;
-                acc[2] += wgt * t[2] * a;
-                acc[3] += wgt * t[3];
+                for c in 0..4 {
+                    acc[c] += wgt * t[c];
+                }
             }
         }
-        unpremultiply(acc)
+        acc
     }
 }
 
@@ -164,47 +152,43 @@ fn linear_to_srgb(c: f64) -> f64 {
     }
 }
 
-fn mix_stops(a: [u8; 4], b: [u8; 4], t: f64, linear_rgb: bool) -> [u8; 4] {
+fn mix_stops_float(a: [u8; 4], b: [u8; 4], t: f64, linear_rgb: bool) -> [f64; 4] {
     let t = t.clamp(0.0, 1.0);
     if linear_rgb {
         std::array::from_fn(|i| {
             if i == 3 {
-                let v = f64::from(a[3]) + (f64::from(b[3]) - f64::from(a[3])) * t;
-                v.round().clamp(0.0, 255.0) as u8
+                f64::from(a[3]) + (f64::from(b[3]) - f64::from(a[3])) * t
             } else {
                 let ca = srgb_to_linear(f64::from(a[i]) / 255.0);
                 let cb = srgb_to_linear(f64::from(b[i]) / 255.0);
-                let v = linear_to_srgb(ca + (cb - ca) * t) * 255.0;
-                v.round().clamp(0.0, 255.0) as u8
+                linear_to_srgb(ca + (cb - ca) * t) * 255.0
             }
         })
     } else {
-        std::array::from_fn(|i| {
-            let v = f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t;
-            v.round().clamp(0.0, 255.0) as u8
-        })
+        std::array::from_fn(|i| f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t)
     }
 }
 
-fn ramp(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [u8; 4] {
+fn ramp_float(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [f64; 4] {
+    let to_f = |c: [u8; 4]| std::array::from_fn(|i| f64::from(c[i]));
     if stops.is_empty() {
-        return [0; 4];
+        return [0.0; 4];
     }
     let t = spread.apply(t);
     if t <= stops[0].offset {
-        return stops[0].color;
+        return to_f(stops[0].color);
     }
     if t >= stops[stops.len() - 1].offset {
-        return stops[stops.len() - 1].color;
+        return to_f(stops[stops.len() - 1].color);
     }
     for pair in stops.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if t < b.offset {
             let span = b.offset - a.offset;
             if span <= 0.0 {
-                return b.color;
+                return to_f(b.color);
             }
-            return mix_stops(a.color, b.color, (t - a.offset) / span, linear_rgb);
+            return mix_stops_float(a.color, b.color, (t - a.offset) / span, linear_rgb);
         }
         if t == b.offset {
             // Continue so a later stop at the same offset wins for
@@ -214,11 +198,16 @@ fn ramp(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [u8; 4] {
             // segment that ends here when no duplicate follows.
             let has_dup = stops.iter().filter(|s| s.offset == t).count() > 1;
             if !has_dup {
-                return b.color;
+                return to_f(b.color);
             }
         }
     }
-    stops[stops.len() - 1].color
+    to_f(stops[stops.len() - 1].color)
+}
+
+fn ramp(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [u8; 4] {
+    let c = ramp_float(stops, t, spread, linear_rgb);
+    std::array::from_fn(|i| c[i].round().clamp(0.0, 255.0) as u8)
 }
 
 /// Gradient parameter of point `(px, py)` for a two-point radial
@@ -529,8 +518,175 @@ impl Paint {
             } => {
                 let (u, v) = inv.apply(x, y);
                 let mut c = sample_tile(tile, u, v, true, *sampling);
-                c[3] = (f64::from(c[3]) * opacity).round().clamp(0.0, 255.0) as u8;
-                c
+                for channel in &mut c {
+                    *channel *= opacity;
+                }
+                unpremultiply(c)
+            }
+            Paint::Image {
+                tile,
+                inv,
+                sampling,
+            } => {
+                let (u, v) = inv.apply(x, y);
+                unpremultiply(sample_tile(tile, u, v, false, *sampling))
+            }
+        }
+    }
+
+    /// Straight float sample in 0..255 units, unrounded. Used
+    /// for the low-precision gradient path.
+    pub fn sample_straight_float(&self, x: f64, y: f64) -> [f64; 4] {
+        match self {
+            Paint::Linear {
+                stops,
+                spread,
+                linear_rgb,
+                inv,
+                x1,
+                y1,
+                x2,
+                y2,
+            } => {
+                let (gx, gy) = inv.apply(x, y);
+                let (ax, ay) = (x2 - x1, y2 - y1);
+                let denom = ax * ax + ay * ay;
+                if denom == 0.0 {
+                    return stops.last().map_or([0.0; 4], |s| {
+                        [
+                            f64::from(s.color[0]),
+                            f64::from(s.color[1]),
+                            f64::from(s.color[2]),
+                            f64::from(s.color[3]),
+                        ]
+                    });
+                }
+                let t = ((gx - x1) * ax + (gy - y1) * ay) / denom;
+                ramp_float(stops, t, *spread, *linear_rgb)
+            }
+            Paint::Radial {
+                stops,
+                spread,
+                linear_rgb,
+                inv,
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                fr,
+            } => {
+                let (px, py) = inv.apply(x, y);
+                let t = radial_t_value(*cx, *cy, *r, *fx, *fy, *fr, px, py);
+                ramp_float(stops, t, *spread, *linear_rgb)
+            }
+            _ => std::array::from_fn(|i| f64::from(unpremultiply(self.sample_premult(x, y))[i])),
+        }
+    }
+
+    /// True when the old backend would take its low-precision
+    /// pipeline for this gradient: a pad-spread linear gradient,
+    /// or a pad-spread concentric radial gradient. Other
+    /// gradients and sampled paints take the float pipeline
+    /// there.
+    pub fn is_lowp_gradient(&self) -> bool {
+        match self {
+            Paint::Linear { spread, .. } => *spread == Spread::Pad,
+            Paint::Radial {
+                spread,
+                cx,
+                cy,
+                fx,
+                fy,
+                fr,
+                ..
+            } => *spread == Spread::Pad && *fr == 0.0 && fx == cx && fy == cy,
+            _ => false,
+        }
+    }
+
+    /// True when every gradient stop is opaque.
+    pub fn is_opaque_gradient(&self) -> bool {
+        match self {
+            Paint::Linear { stops, .. } | Paint::Radial { stops, .. } => {
+                stops.iter().all(|s| s.color[3] == 255)
+            }
+            _ => false,
+        }
+    }
+
+    /// Sample the paint in premultiplied float space, channels in
+    /// 0..255 units, with no byte rounding. This matches the old
+    /// backend pipeline, which interpolated and blended in float
+    /// and rounded once on store.
+    pub fn sample_premult(&self, x: f64, y: f64) -> [f64; 4] {
+        match self {
+            Paint::Solid(c) => {
+                let a = f64::from(c[3]) / 255.0;
+                [
+                    f64::from(c[0]) * a,
+                    f64::from(c[1]) * a,
+                    f64::from(c[2]) * a,
+                    f64::from(c[3]),
+                ]
+            }
+            Paint::Linear {
+                stops,
+                spread,
+                linear_rgb,
+                inv,
+                x1,
+                y1,
+                x2,
+                y2,
+            } => {
+                let (gx, gy) = inv.apply(x, y);
+                let (ax, ay) = (x2 - x1, y2 - y1);
+                let denom = ax * ax + ay * ay;
+                if denom == 0.0 {
+                    let c = stops.last().map_or([0.0; 4], |s| {
+                        [
+                            f64::from(s.color[0]),
+                            f64::from(s.color[1]),
+                            f64::from(s.color[2]),
+                            f64::from(s.color[3]),
+                        ]
+                    });
+                    let a = c[3] / 255.0;
+                    return [c[0] * a, c[1] * a, c[2] * a, c[3]];
+                }
+                let t = ((gx - x1) * ax + (gy - y1) * ay) / denom;
+                let c = ramp_float(stops, t, *spread, *linear_rgb);
+                let a = c[3] / 255.0;
+                [c[0] * a, c[1] * a, c[2] * a, c[3]]
+            }
+            Paint::Radial {
+                stops,
+                spread,
+                linear_rgb,
+                inv,
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                fr,
+            } => {
+                let (px, py) = inv.apply(x, y);
+                let t = radial_t_value(*cx, *cy, *r, *fx, *fy, *fr, px, py);
+                let c = ramp_float(stops, t, *spread, *linear_rgb);
+                let a = c[3] / 255.0;
+                [c[0] * a, c[1] * a, c[2] * a, c[3]]
+            }
+            Paint::Pattern {
+                tile,
+                inv,
+                opacity,
+                sampling,
+            } => {
+                let (u, v) = inv.apply(x, y);
+                let c = sample_tile(tile, u, v, true, *sampling);
+                std::array::from_fn(|i| c[i] * opacity)
             }
             Paint::Image {
                 tile,
@@ -544,9 +700,9 @@ impl Paint {
     }
 }
 
-fn sample_tile(tile: &Tile, x: f64, y: f64, wrap: bool, sampling: Sampling) -> [u8; 4] {
+fn sample_tile(tile: &Tile, x: f64, y: f64, wrap: bool, sampling: Sampling) -> [f64; 4] {
     if tile.width == 0 || tile.height == 0 || !x.is_finite() || !y.is_finite() {
-        return [0; 4];
+        return [0.0; 4];
     }
     match sampling {
         Sampling::Nearest => tile.sample_nearest(x, y, wrap),
