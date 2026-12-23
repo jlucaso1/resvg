@@ -225,6 +225,78 @@ fn blend_pixel(
         out[3] = (out_a.max(0.0).min(1.0) * 255.0).round_ties_even() as u8;
         return out;
     }
+    if matches!(
+        mode,
+        usvg::BlendMode::Multiply
+            | usvg::BlendMode::Screen
+            | usvg::BlendMode::Darken
+            | usvg::BlendMode::Lighten
+            | usvg::BlendMode::Difference
+            | usvg::BlendMode::Exclusion
+            | usvg::BlendMode::Overlay
+            | usvg::BlendMode::HardLight
+            | usvg::BlendMode::SoftLight
+    ) {
+        // Separable modes in premultiplied f32, following the
+        // old backend blend stages. Dodge and burn keep the
+        // straight formula below: their premultiplied forms use
+        // an approximate reciprocal.
+        const FACTOR: f32 = 1.0 / 255.0;
+        let opacity32 = opacity as f32;
+        let s: [f32; 4] = std::array::from_fn(|i| (src_premult[i] as f32 * FACTOR) * opacity32);
+        let d: [f32; 4] = std::array::from_fn(|i| f32::from(dst[i]) * FACTOR);
+        let (sa, da) = (s[3], d[3]);
+        let inv = |v: f32| 1.0 - v;
+        let two = |v: f32| v + v;
+        let blend_ch = |sc: f32, dc: f32| -> f32 {
+            match mode {
+                usvg::BlendMode::Multiply => sc * inv(da) + dc * inv(sa) + sc * dc,
+                usvg::BlendMode::Screen => sc + dc - sc * dc,
+                usvg::BlendMode::Darken => sc + dc - (sc * da).max(dc * sa),
+                usvg::BlendMode::Lighten => sc + dc - (sc * da).min(dc * sa),
+                usvg::BlendMode::Difference => sc + dc - two((sc * da).min(dc * sa)),
+                usvg::BlendMode::Exclusion => sc + dc - two(sc * dc),
+                usvg::BlendMode::Overlay => {
+                    sc * inv(da) + dc * inv(sa) + if two(dc) <= da {
+                        two(sc * dc)
+                    } else {
+                        sa * da - two((da - dc) * (sa - sc))
+                    }
+                }
+                usvg::BlendMode::HardLight => {
+                    sc * inv(da) + dc * inv(sa) + if two(sc) <= sa {
+                        two(sc * dc)
+                    } else {
+                        sa * da - two((da - dc) * (sa - sc))
+                    }
+                }
+                usvg::BlendMode::SoftLight => {
+                    let m = if da > 0.0 { dc / da } else { 0.0 };
+                    let s2 = two(sc);
+                    let m4 = two(two(m));
+                    let dark_src = dc * (sa + (s2 - sa) * (1.0 - m));
+                    let dark_dst = (m4 * m4 + m4) * (m - 1.0) + 7.0 * m;
+                    let lite_dst = m.sqrt() - m;
+                    let lite_src =
+                        dc * sa + da * (s2 - sa) * if two(dc) <= da { dark_dst } else { lite_dst };
+                    sc * inv(da) + dc * inv(sa) + if s2 <= sa { dark_src } else { lite_src }
+                }
+                _ => unreachable!(),
+            }
+        };
+        let mut out = [0u8; 4];
+        for i in 0..3 {
+            let v = blend_ch(s[i], d[i]);
+            out[i] = (v.max(0.0).min(1.0) * 255.0).round_ties_even() as u8;
+        }
+        let out_a = match mode {
+            usvg::BlendMode::Multiply => sa * inv(da) + da * inv(sa) + sa * da,
+            usvg::BlendMode::Screen => sa + da - sa * da,
+            _ => da.mul_add(inv(sa), sa),
+        };
+        out[3] = (out_a.max(0.0).min(1.0) * 255.0).round_ties_even() as u8;
+        return out;
+    }
     let a_b = f64::from(dst[3]) / 255.0;
     let cs: [f64; 3] = if src_a_byte > 0.0 {
         std::array::from_fn(|i| (src_premult[i] / src_a_byte).clamp(0.0, 1.0))
