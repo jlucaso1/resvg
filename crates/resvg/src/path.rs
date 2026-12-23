@@ -3,7 +3,7 @@
 
 use crate::affine::Affine;
 use crate::flatten::Subpath;
-use crate::flatten::flatten_path;
+use crate::flatten::{flatten_path, flatten_path_tiny};
 use crate::paint::{Paint, Spread, Stop, Tile};
 use crate::raster::{
     fill_polygons, fill_polygons_exact, fill_polygons_sampled, fill_polygons_sampled_exact,
@@ -47,7 +47,7 @@ pub fn fill_path(
     let paint = build_paint(fill.paint(), fill.opacity(), transform, ctx)?;
 
     let ts = Affine::from_transform(transform);
-    let polys = flatten_path(path.data(), ts, FLATTEN_TOLERANCE);
+    let polys = flatten_path_tiny(path.data(), ts);
     let aa = path.rendering_mode().use_shape_antialiasing();
 
     draw_polygons(surface, &polys, fill.rule(), aa, false, &paint);
