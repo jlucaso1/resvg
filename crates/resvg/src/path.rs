@@ -5,7 +5,9 @@ use crate::affine::Affine;
 use crate::flatten::Subpath;
 use crate::flatten::flatten_path;
 use crate::paint::{Paint, Spread, Stop, Tile};
-use crate::raster::{fill_polygons, fill_polygons_sampled};
+use crate::raster::{
+    fill_polygons, fill_polygons_exact, fill_polygons_sampled, fill_polygons_sampled_exact,
+};
 use crate::render::Context;
 use crate::stroke::{StrokeParams, stroke_to_polygons};
 use crate::surface::{Layer, Surface};
@@ -48,7 +50,7 @@ pub fn fill_path(
     let polys = flatten_path(path.data(), ts, FLATTEN_TOLERANCE);
     let aa = path.rendering_mode().use_shape_antialiasing();
 
-    draw_polygons(surface, &polys, fill.rule(), aa, &paint);
+    draw_polygons(surface, &polys, fill.rule(), aa, false, &paint);
     Some(())
 }
 
@@ -86,8 +88,20 @@ fn stroke_path(
         })
         .collect();
     let aa = path.rendering_mode().use_shape_antialiasing();
+    // Tiny-skia draws strokes at most one device pixel wide with
+    // its hairline walker. Exact area coverage of the outline
+    // matches that walker where supersampled outline coverage
+    // does not, so hairline strokes take the exact path below.
+    let hairline = aa && is_hairline(ts, params.width);
 
-    draw_polygons(surface, &device_polys, usvg::FillRule::NonZero, aa, &paint);
+    draw_polygons(
+        surface,
+        &device_polys,
+        usvg::FillRule::NonZero,
+        aa,
+        hairline,
+        &paint,
+    );
     Some(())
 }
 
@@ -99,24 +113,51 @@ fn draw_polygons(
     polys: &[Subpath],
     rule: usvg::FillRule,
     aa: bool,
+    exact: bool,
     paint: &Paint,
 ) {
     if paint.is_sampled() {
         let (width, height) = (surface.width(), surface.height());
-        fill_polygons_sampled(surface.data_mut(), width, height, polys, rule, aa, paint);
+        if exact {
+            fill_polygons_sampled_exact(surface.data_mut(), width, height, polys, rule, paint);
+        } else {
+            fill_polygons_sampled(surface.data_mut(), width, height, polys, rule, aa, paint);
+        }
         return;
     }
     let mut batch = risco::Batch::default();
-    fill_polygons(
-        &mut batch,
-        polys,
-        rule,
-        aa,
-        surface.width(),
-        surface.height(),
-        paint,
-    );
+    if exact {
+        fill_polygons_exact(
+            &mut batch,
+            polys,
+            rule,
+            surface.width(),
+            surface.height(),
+            paint,
+        );
+    } else {
+        fill_polygons(
+            &mut batch,
+            polys,
+            rule,
+            aa,
+            surface.width(),
+            surface.height(),
+            paint,
+        );
+    }
     surface.draw_batch(&batch);
+}
+
+fn is_hairline(ts: Affine, width: f64) -> bool {
+    fn fast_len(x: f64, y: f64) -> f64 {
+        let (mut x, mut y) = (x.abs(), y.abs());
+        if x < y {
+            std::mem::swap(&mut x, &mut y);
+        }
+        x + y * 0.5
+    }
+    fast_len(ts.a * width, ts.b * width) <= 1.0 && fast_len(ts.c * width, ts.d * width) <= 1.0
 }
 
 fn spread_of(m: usvg::SpreadMethod) -> Spread {

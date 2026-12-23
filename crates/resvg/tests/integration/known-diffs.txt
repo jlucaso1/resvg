@@ -74,9 +74,6 @@ tests/filters/filter/in=FillPaint-with-pattern
 tests/filters/filter/in=FillPaint-with-target-on-g
 tests/filters/filter/in=StrokePaint
 tests/filters/filter/path-bbox
-tests/filters/filter/subregion-and-primitiveUnits=objectBoundingBox-1
-tests/filters/filter/subregion-and-primitiveUnits=objectBoundingBox-2
-tests/filters/filter/subregion-and-primitiveUnits=objectBoundingBox-3
 tests/filters/filter/transform-on-shape
 tests/filters/filter/transform-on-shape-with-filter-region
 tests/filters/filter/with-clip-path
@@ -696,7 +693,6 @@ tests/text/text/glyph-splitting
 tests/text/text/ligatures-handling-in-mixed-fonts-1
 tests/text/text/ligatures-handling-in-mixed-fonts-2
 tests/text/text/mm-coordinates
-tests/text/text/nested
 tests/text/text/no-coordinates
 tests/text/text/percent-value-on-dx-and-dy
 tests/text/text/percent-value-on-x-and-y
@@ -782,11 +778,9 @@ tests/text/textPath/with-transform-outside-a-referenced-path
 tests/text/textPath/with-underline
 tests/text/textPath/writing-mode=tb
 tests/text/tref/link-to-a-complex-text
-tests/text/tref/link-to-a-non-SVG-element
 tests/text/tref/link-to-a-non-text-element
 tests/text/tref/link-to-an-external-file-element
 tests/text/tref/link-to-text
-tests/text/tref/nested
 tests/text/tref/position-attributes
 tests/text/tref/style-attributes
 tests/text/tref/with-a-title-child
@@ -804,7 +798,6 @@ tests/text/tspan/nested
 tests/text/tspan/nested-rotate
 tests/text/tspan/nested-whitespaces
 tests/text/tspan/only-with-y
-tests/text/tspan/outside-the-text
 tests/text/tspan/pseudo-multi-line
 tests/text/tspan/rotate-and-display-none
 tests/text/tspan/rotate-on-child
@@ -830,7 +823,6 @@ tests/text/word-spacing/0
 tests/text/word-spacing/10
 tests/text/word-spacing/2mm
 tests/text/word-spacing/5percent
-tests/text/word-spacing/large-negative
 tests/text/word-spacing/normal
 tests/text/writing-mode/arabic-with-rl
 tests/text/writing-mode/horizontal-tb

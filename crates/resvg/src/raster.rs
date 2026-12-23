@@ -412,7 +412,29 @@ pub fn fill_polygons(
     paint: &Paint,
 ) {
     let mut sink = BatchSink { batch, paint };
-    sweep(polys, rule, aa, width, height, &mut sink);
+    let mode = if aa {
+        FillMode::Super
+    } else {
+        FillMode::Center
+    };
+    sweep(polys, rule, mode, width, height, &mut sink);
+}
+
+/// Fill with exact area coverage. Used for hairline strokes, which
+/// tiny-skia draws with its hairline walker instead of an outline
+/// fill. Exact area matches that walker within one step on the
+/// straight hairlines in the test suite, where supersampled
+/// outline coverage differs by a subrow step.
+pub fn fill_polygons_exact(
+    batch: &mut risco::Batch,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    width: u32,
+    height: u32,
+    paint: &Paint,
+) {
+    let mut sink = BatchSink { batch, paint };
+    sweep(polys, rule, FillMode::Exact, width, height, &mut sink);
 }
 
 /// Fill flattened polygons with a sampled paint (pattern or image)
@@ -429,13 +451,38 @@ pub fn fill_polygons_sampled(
     paint: &Paint,
 ) {
     let mut sink = SampledSink { paint, data, width };
-    sweep(polys, rule, aa, width, height, &mut sink);
+    let mode = if aa {
+        FillMode::Super
+    } else {
+        FillMode::Center
+    };
+    sweep(polys, rule, mode, width, height, &mut sink);
+}
+
+/// Sampled paint version of `fill_polygons_exact`.
+pub fn fill_polygons_sampled_exact(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    paint: &Paint,
+) {
+    let mut sink = SampledSink { paint, data, width };
+    sweep(polys, rule, FillMode::Exact, width, height, &mut sink);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillMode {
+    Super,
+    Exact,
+    Center,
 }
 
 fn sweep<S: FillSink>(
     polys: &[Subpath],
     rule: usvg::FillRule,
-    aa: bool,
+    mode: FillMode,
     width: u32,
     height: u32,
     sink: &mut S,
@@ -489,7 +536,7 @@ fn sweep<S: FillSink>(
     if col1 <= col0 || row1 <= row0 {
         return;
     }
-    if aa {
+    if mode == FillMode::Super {
         fill_supersampled(sink, polys, rule, col0, col1, row0, row1);
         return;
     }
@@ -519,7 +566,7 @@ fn sweep<S: FillSink>(
         let ry0 = f64::from(row);
         let ry1 = ry0 + 1.0;
 
-        if !aa {
+        if mode == FillMode::Center {
             let ym = ry0 + 0.5;
             inters.clear();
             for &i in &active {
