@@ -248,10 +248,16 @@ impl LowpSink<'_> {
         if idx + 4 > self.data.len() {
             return;
         }
-        let c = self
-            .paint
-            .sample_straight_float(x as f64 + 0.5, y as f64 + 0.5);
-        let to_byte = |v: f64| v.round().clamp(0.0, 255.0) as u32;
+        let straight: [u32; 4] = match self.paint.sample_lowp_bytes(x as f64 + 0.5, y as f64 + 0.5)
+        {
+            Some(b) => b.map(u32::from),
+            None => {
+                let c = self
+                    .paint
+                    .sample_straight_float(x as f64 + 0.5, y as f64 + 0.5);
+                std::array::from_fn(|i| c[i].round().clamp(0.0, 255.0) as u32)
+            }
+        };
         let cov = coverage_byte.min(255);
         let data = &mut self.data[idx..idx + 4];
         if self.opaque {
@@ -259,18 +265,18 @@ impl LowpSink<'_> {
             // the old backend: div255(dst * inv(cov) + src * cov).
             let rest = 255 - cov;
             for channel in 0..3 {
-                let out = div255(u32::from(data[channel]) * rest + to_byte(c[channel]) * cov);
+                let out = div255(u32::from(data[channel]) * rest + straight[channel] * cov);
                 data[channel] = out.min(255) as u8;
             }
             let out_a = div255(u32::from(data[3]) * rest + 255 * cov);
             data[3] = out_a.min(255) as u8;
             return;
         }
-        let ab = to_byte(c[3]);
+        let ab = straight[3];
         let sa = div255(ab * cov);
         let rest = 255 - sa;
         for channel in 0..3 {
-            let p = div255(div255(to_byte(c[channel]) * ab) * cov);
+            let p = div255(div255(straight[channel] * ab) * cov);
             let out = p + div255(u32::from(data[channel]) * rest);
             data[channel] = out.min(255) as u8;
         }

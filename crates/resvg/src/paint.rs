@@ -353,6 +353,151 @@ fn ramp_candidates(stops: &[Stop], spread: Spread, tmin: f64, tmax: f64) -> Vec<
     cand
 }
 
+/// Low-precision linear gradient data following the old
+/// backend gradient stage: a single f32 matrix mapping device
+/// points to the gradient parameter, plus per-segment
+/// factor and bias colours in normalized f32.
+pub struct LowpLinear {
+    m: [f32; 6],
+    factors: Vec<[f32; 4]>,
+    biases: Vec<[f32; 4]>,
+    t_values: Vec<f32>,
+}
+
+impl LowpLinear {
+    pub fn new(
+        grad_ts: usvg::Transform,
+        node_ts: usvg::Transform,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        stops: &[Stop],
+    ) -> Option<Self> {
+        if stops.len() < 2 {
+            return None;
+        }
+        let combined = grad_ts.post_concat(node_ts);
+        let inv = combined.invert()?;
+        let (mut vx, mut vy) = (x2 - x1, y2 - y1);
+        let mag = (vx * vx + vy * vy).sqrt();
+        if mag == 0.0 || !mag.is_finite() {
+            return None;
+        }
+        let inv_mag = 1.0 / mag;
+        vx *= inv_mag;
+        vy *= inv_mag;
+        let sdot = |a: f32, b: f32, c: f32, d: f32| a * b + c * d;
+        let (sin, cos) = (-vy, vx);
+        let cos_inv = 1.0 - cos;
+        let mut unit = usvg::Transform::from_row(
+            cos,
+            sin,
+            -sin,
+            cos,
+            sdot(sin, y1, cos_inv, x1),
+            sdot(-sin, x1, cos_inv, y1),
+        );
+        unit = unit.post_translate(-x1, -y1);
+        unit = unit.post_scale(inv_mag, inv_mag);
+        let m_ts = inv.post_concat(unit);
+
+        let col32 = |s: &Stop| -> [f32; 4] { std::array::from_fn(|i| s.color[i] as f32 / 255.0) };
+        let mut pos: Vec<f32> = stops
+            .iter()
+            .map(|s| (s.offset as f32).clamp(0.0, 1.0))
+            .collect();
+        let mut cols: Vec<[f32; 4]> = stops.iter().map(col32).collect();
+        let dummy_first = pos[0] != 0.0;
+        if dummy_first {
+            pos.insert(0, 0.0);
+            let c = cols[0];
+            cols.insert(0, c);
+        }
+        if *pos.last().unwrap() != 1.0 {
+            pos.push(1.0);
+            let c = *cols.last().unwrap();
+            cols.push(c);
+        }
+        let start_index = if dummy_first { 0 } else { 1 };
+        let mut prev = 0.0f32;
+        for i in start_index..pos.len() {
+            let curr = if i + 1 == pos.len() {
+                1.0
+            } else {
+                pos[i].clamp(prev, 1.0)
+            };
+            pos[i] = curr.clamp(0.0, 1.0);
+            prev = curr;
+        }
+
+        let (first_stop, last_stop) = if cols.len() > 2 {
+            let first = if cols[0] != cols[1] { 0 } else { 1 };
+            let len = cols.len();
+            let last = if cols[len - 2] != cols[len - 1] {
+                len - 1
+            } else {
+                len - 2
+            };
+            (first, last)
+        } else {
+            (0, 1)
+        };
+
+        let mut factors: Vec<[f32; 4]> = Vec::new();
+        let mut biases: Vec<[f32; 4]> = Vec::new();
+        let mut t_values: Vec<f32> = Vec::new();
+        let mut t_l = pos[first_stop];
+        let mut c_l = cols[first_stop];
+        factors.push([0.0; 4]);
+        biases.push(c_l);
+        t_values.push(0.0);
+        for i in first_stop..last_stop {
+            let t_r = pos[i + 1];
+            let c_r = cols[i + 1];
+            if t_l < t_r {
+                let f = std::array::from_fn(|c| (c_r[c] - c_l[c]) / (t_r - t_l));
+                factors.push(f);
+                biases.push(std::array::from_fn(|c| c_l[c] - f[c] * t_l));
+                t_values.push(t_l.clamp(0.0, 1.0));
+            }
+            t_l = t_r;
+            c_l = c_r;
+        }
+        factors.push([0.0; 4]);
+        biases.push(c_l);
+        t_values.push(t_l.clamp(0.0, 1.0));
+
+        Some(Self {
+            m: [m_ts.sx, m_ts.ky, m_ts.kx, m_ts.sy, m_ts.tx, m_ts.ty],
+            factors,
+            biases,
+            t_values,
+        })
+    }
+
+    fn sample_bytes(&self, x: f64, y: f64) -> [u8; 4] {
+        let (xf, yf) = (x as f32, y as f32);
+        let t = mad32(xf, self.m[0], mad32(yf, self.m[2], self.m[4]));
+        let mut idx = 0usize;
+        for i in 1..self.t_values.len() {
+            if t >= self.t_values[i] {
+                idx += 1;
+            }
+        }
+        let f = self.factors[idx];
+        let b = self.biases[idx];
+        let mut out = [0u8; 4];
+        for c in 0..3 {
+            let v = mad32(t, f[c], b[c]).max(0.0).min(1.0) * 255.0 + 0.5;
+            out[c] = (v as u32).min(255) as u8;
+        }
+        let va = mad32(t, f[3], b[3]) * 255.0 + 0.5;
+        out[3] = (va as u32).min(255) as u8;
+        out
+    }
+}
+
 /// A fill or stroke paint, sampled in device space.
 pub enum Paint {
     Solid([u8; 4]),
@@ -366,6 +511,8 @@ pub enum Paint {
         y1: f64,
         x2: f64,
         y2: f64,
+        /// Low-precision gradient data for pad spreads.
+        lowp: Option<LowpLinear>,
     },
     Radial {
         stops: Vec<Stop>,
@@ -552,6 +699,7 @@ impl Paint {
                 y1,
                 x2,
                 y2,
+                lowp: _,
             } => {
                 let (gx, gy) = inv.apply(x, y);
                 let (ax, ay) = (x2 - x1, y2 - y1);
@@ -617,6 +765,7 @@ impl Paint {
                 y1,
                 x2,
                 y2,
+                lowp: _,
             } => {
                 let (gx, gy) = inv.apply(x, y);
                 let (ax, ay) = (x2 - x1, y2 - y1);
@@ -646,6 +795,17 @@ impl Paint {
                 ramp_float(stops, t, *spread, *linear_rgb)
             }
             _ => std::array::from_fn(|i| f64::from(unpremultiply(self.sample_premult(x, y))[i])),
+        }
+    }
+
+    /// Straight colour bytes from the low-precision gradient
+    /// stage, when this paint carries lowp linear data.
+    pub fn sample_lowp_bytes(&self, x: f64, y: f64) -> Option<[u8; 4]> {
+        match self {
+            Paint::Linear {
+                lowp: Some(lowp), ..
+            } => Some(lowp.sample_bytes(x, y)),
+            _ => None,
         }
     }
 
@@ -704,6 +864,7 @@ impl Paint {
                 y1,
                 x2,
                 y2,
+                lowp: _,
             } => {
                 let (gx, gy) = inv.apply(x, y);
                 let (ax, ay) = (x2 - x1, y2 - y1);
@@ -825,6 +986,7 @@ mod tests {
             y1: 0.0,
             x2: 10.0,
             y2: 0.0,
+            lowp: None,
         };
         assert_eq!(p.sample_device(0.0, 5.0), [255, 0, 0, 255]);
         assert_eq!(p.sample_device(10.0, 5.0), [0, 0, 255, 255]);
@@ -878,6 +1040,7 @@ mod tests {
             y1: 0.0,
             x2: 0.6,
             y2: 0.0,
+            lowp: None,
         };
         let splits = p.split_xs(150, 30, 270);
         let expect = [78.0, 126.0, 174.0, 222.0];

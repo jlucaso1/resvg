@@ -227,6 +227,19 @@ fn build_paint(
         usvg::Paint::LinearGradient(lg) => {
             let (stops, linear_rgb) = gradient_stops(lg, opacity);
             let inv = device_to_gradient_inv(transform, lg.transform())?;
+            let lowp = if lg.spread_method() == usvg::SpreadMethod::Pad {
+                crate::paint::LowpLinear::new(
+                    lg.transform(),
+                    transform,
+                    lg.x1(),
+                    lg.y1(),
+                    lg.x2(),
+                    lg.y2(),
+                    &stops,
+                )
+            } else {
+                None
+            };
             Some(Paint::Linear {
                 stops,
                 spread: spread_of(lg.spread_method()),
@@ -236,6 +249,7 @@ fn build_paint(
                 y1: f64::from(lg.y1()),
                 x2: f64::from(lg.x2()),
                 y2: f64::from(lg.y2()),
+                lowp,
             })
         }
         usvg::Paint::RadialGradient(rg) => {
