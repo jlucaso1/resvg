@@ -1,6 +1,3 @@
 tests/filters/feFlood/complex-transform
 tests/filters/feImage/link-on-an-element-with-complex-transform
 tests/filters/feTurbulence/complex-transform
-tests/painting/context/with-pattern-in-use
-tests/painting/context/with-pattern-on-marker
-tests/structure/image/embedded-16bit-png
