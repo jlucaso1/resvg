@@ -69,10 +69,12 @@ def decode_png(path):
     if interlace != 0:
         raise ValueError("interlaced PNG not supported")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
-    if bit_depth != 8:
+    if bit_depth not in (1, 2, 4, 8, 16):
         raise ValueError(f"bit depth {bit_depth} not supported")
     raw = zlib.decompress(bytes(idat))
-    stride = width * channels
+    bits_per_pixel = channels * bit_depth
+    stride = (width * bits_per_pixel + 7) // 8
+    bpp = max(1, (bits_per_pixel + 7) // 8)
     out = bytearray(height * stride)
     prev = bytearray(stride)
     p = 0
@@ -84,20 +86,20 @@ def decode_png(path):
         if filt == 0:
             pass
         elif filt == 1:
-            for i in range(channels, stride):
-                row[i] = (row[i] + row[i - channels]) & 0xFF
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
         elif filt == 2:
             for i in range(stride):
                 row[i] = (row[i] + prev[i]) & 0xFF
         elif filt == 3:
             for i in range(stride):
-                left = row[i - channels] if i >= channels else 0
+                left = row[i - bpp] if i >= bpp else 0
                 row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
         elif filt == 4:
             for i in range(stride):
-                a = row[i - channels] if i >= channels else 0
+                a = row[i - bpp] if i >= bpp else 0
                 b = prev[i]
-                c = prev[i - channels] if i >= channels else 0
+                c = prev[i - bpp] if i >= bpp else 0
                 pa = abs(b - c)
                 pb = abs(a - c)
                 pc = abs(a + b - c - c)
@@ -107,6 +109,23 @@ def decode_png(path):
             raise ValueError(f"unknown PNG filter {filt}")
         out[y * stride : (y + 1) * stride] = row
         prev = row
+    if bit_depth == 16:
+        samples = bytearray(height * width * channels)
+        for i in range(height * width * channels):
+            samples[i] = out[i * 2]
+        out = samples
+    elif bit_depth < 8:
+        maxval = (1 << bit_depth) - 1
+        mask = maxval
+        samples = bytearray(height * width * channels)
+        for px in range(width * height):
+            for ch in range(channels):
+                bitpos = (px * channels + ch) * bit_depth
+                byte = out[bitpos // 8]
+                shift = 8 - bit_depth - (bitpos % 8)
+                s = (byte >> shift) & mask
+                samples[px * channels + ch] = s * 255 // maxval if color_type == 0 else s
+        out = samples
     rgba = bytearray(width * height * 4)
     if color_type == 6:
         rgba[:] = out
