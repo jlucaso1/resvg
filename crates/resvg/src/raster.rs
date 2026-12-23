@@ -1,0 +1,467 @@
+// Copyright 2026 the Resvg Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+use crate::flatten::Subpath;
+use crate::paint::{Paint, RiscoPaint};
+use risco::Paint as _;
+
+#[derive(Clone, Copy)]
+struct Edge {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    ymin: f64,
+    ymax: f64,
+    delta: i32,
+}
+
+impl Edge {
+    fn x_at(&self, y: f64) -> f64 {
+        let t = ((y - self.y0) / (self.y1 - self.y0)).clamp(0.0, 1.0);
+        self.x0 + t * (self.x1 - self.x0)
+    }
+}
+
+fn overlap(xa: f64, xb: f64, px: f64) -> f64 {
+    let (lo, hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+    (hi.min(px + 1.0) - lo.max(px)).max(0.0)
+}
+
+fn vertex(
+    paint: &Paint,
+    x: f32,
+    y: f32,
+    sx: f32,
+    sy: f32,
+    alpha_scale: f64,
+    flat: Option<risco::Color>,
+) -> risco::Vertex {
+    // The paint is sampled at (sx, sy), a hair inside the quad,
+    // so a vertex exactly on a hard stop or a spread cycle
+    // boundary takes the colour from inside this quad instead of
+    // from the far side of the discontinuity.
+    let mut color = match flat {
+        Some(c) => c,
+        None => RiscoPaint(paint).sample(risco::Point { x: sx, y: sy }),
+    };
+    if alpha_scale < 1.0 {
+        color[3] = (f64::from(color[3]) * alpha_scale)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+    risco::Vertex::new([x, y, 0.0], color)
+}
+
+/// Emit one axis-aligned quad in pixel coordinates.
+fn emit_quad(
+    batch: &mut risco::Batch,
+    paint: &Paint,
+    x0: i32,
+    x1: i32,
+    y: i32,
+    alpha_scale: f64,
+    force_flat: bool,
+) {
+    let (fx0, fx1, fy0, fy1) = (x0 as f32, x1 as f32, y as f32, (y + 1) as f32);
+    let flat = if (paint.center_flat() || force_flat) && x1 - x0 == 1 {
+        Some(RiscoPaint(paint).sample(risco::Point {
+            x: (x0 as f32 + 0.5),
+            y: (y as f32 + 0.5),
+        }))
+    } else {
+        None
+    };
+    let e = 0.001f32;
+    let a = vertex(paint, fx0, fy0, fx0 + e, fy0 + e, alpha_scale, flat);
+    let b = vertex(paint, fx1, fy0, fx1 - e, fy0 + e, alpha_scale, flat);
+    let c = vertex(paint, fx1, fy1, fx1 - e, fy1 - e, alpha_scale, flat);
+    let d = vertex(paint, fx0, fy1, fx0 + e, fy1 - e, alpha_scale, flat);
+    let _ = batch.quad([a, b, c, d]);
+}
+
+fn emit_span(batch: &mut risco::Batch, paint: &Paint, x0: i32, x1: i32, y: i32) {
+    let chunk = paint.chunk().max(1);
+    // Float boundaries become pixel splits. A boundary within
+    // 0.01px of an integer counts as being on that integer.
+    // Otherwise the split goes to the next pixel boundary and
+    // the pixel containing the boundary is emitted flat, sampled
+    // at its centre, so the discontinuity stays inside it.
+    let mut splits: Vec<(i32, Option<i32>)> = Vec::new();
+    for xf in paint.split_xs(y, x0, x1) {
+        let rounded = xf.round();
+        let (px, bp) = if (xf - rounded).abs() < 0.01 {
+            (rounded as i32, None)
+        } else {
+            (xf.ceil() as i32, Some(xf.floor() as i32))
+        };
+        if px > x0 && px < x1 {
+            splits.push((px, bp));
+        }
+    }
+    splits.sort_unstable();
+    splits.dedup_by(|a, b| {
+        if a.0 == b.0 {
+            if b.1.is_none() && a.1.is_some() {
+                b.1 = a.1;
+            }
+            true
+        } else {
+            false
+        }
+    });
+
+    let mut seg_start = x0;
+    for &(split, boundary_pixel) in splits.iter().chain(std::iter::once(&(x1, None))) {
+        let limit = boundary_pixel.unwrap_or(split);
+        let mut x = seg_start;
+        while x < limit {
+            let remaining = (limit - x) as usize;
+            let end = if chunk >= remaining {
+                limit
+            } else {
+                x.saturating_add(chunk.min(remaining) as i32)
+            };
+            emit_quad(batch, paint, x, end, y, 1.0, false);
+            x = end;
+        }
+        if let Some(bp) = boundary_pixel {
+            if bp >= seg_start && bp < split {
+                emit_quad(batch, paint, bp, bp + 1, y, 1.0, true);
+            }
+        }
+        seg_start = split;
+    }
+}
+
+/// Fill flattened polygons into a risco batch.
+///
+/// Coverage is the exact area of polygon intersect pixel square,
+/// computed row by row. With `aa` false a pixel is filled when
+/// its centre lies inside.
+pub fn fill_polygons(
+    batch: &mut risco::Batch,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    aa: bool,
+    width: u32,
+    height: u32,
+    paint: &Paint,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let mut edges: Vec<Edge> = Vec::new();
+    let (mut minx, mut miny) = (f64::INFINITY, f64::INFINITY);
+    let (mut maxx, mut maxy) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for sub in polys {
+        let pts = &sub.points;
+        if pts.len() < 2 {
+            continue;
+        }
+        for p in pts {
+            minx = minx.min(p.0);
+            miny = miny.min(p.1);
+            maxx = maxx.max(p.0);
+            maxy = maxy.max(p.1);
+        }
+        let n = pts.len();
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if a == b || a.1 == b.1 {
+                continue;
+            }
+            if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+                continue;
+            }
+            edges.push(Edge {
+                x0: a.0,
+                y0: a.1,
+                x1: b.0,
+                y1: b.1,
+                ymin: a.1.min(b.1),
+                ymax: a.1.max(b.1),
+                delta: if b.1 > a.1 { 1 } else { -1 },
+            });
+        }
+    }
+    if edges.is_empty() || !minx.is_finite() {
+        return;
+    }
+
+    let col0 = minx.floor().max(0.0) as i32;
+    let col1 = maxx.ceil().min(f64::from(width)) as i32;
+    let row0 = miny.floor().max(0.0) as i32;
+    let row1 = maxy.ceil().min(f64::from(height)) as i32;
+    if col1 <= col0 || row1 <= row0 {
+        return;
+    }
+    let cols = (col1 - col0) as usize;
+
+    // Bucket edges by their first row, then sweep.
+    let mut order: Vec<usize> = (0..edges.len()).collect();
+    order.sort_by_key(|&i| edges[i].ymin.floor().max(0.0) as i32);
+    let row_start = |e: &Edge| e.ymin.floor().max(0.0) as i32;
+    let row_end = |e: &Edge| e.ymax.ceil().min(f64::from(height)) as i32;
+
+    let mut active: Vec<usize> = Vec::new();
+    let mut next = 0usize;
+    let mut coverage = vec![0.0f64; cols];
+    let mut crit: Vec<f64> = Vec::new();
+    let mut inters: Vec<(f64, i32, usize)> = Vec::new();
+
+    for row in row0..row1 {
+        while next < order.len() && row_start(&edges[order[next]]) <= row {
+            active.push(order[next]);
+            next += 1;
+        }
+        active.retain(|&i| row_end(&edges[i]) > row);
+        if active.is_empty() {
+            continue;
+        }
+        let ry0 = f64::from(row);
+        let ry1 = ry0 + 1.0;
+
+        if !aa {
+            let ym = ry0 + 0.5;
+            inters.clear();
+            for &i in &active {
+                let e = &edges[i];
+                if ym >= e.ymin && ym < e.ymax {
+                    inters.push((e.x_at(ym), e.delta, i));
+                }
+            }
+            inters.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (sx, ex) in spans(&inters, rule) {
+                let xa = edges[sx].x_at(ym);
+                let xb = edges[ex].x_at(ym);
+                let (lo, hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+                let px0 = ((lo - 0.5).ceil() as i32).max(col0);
+                let px1 = ((hi - 0.5).ceil() as i32).min(col1);
+                if px1 > px0 {
+                    emit_span(batch, paint, px0, px1, row);
+                }
+            }
+            continue;
+        }
+
+        crit.clear();
+        crit.push(ry0);
+        crit.push(ry1);
+        for &i in &active {
+            let e = &edges[i];
+            for vy in [e.y0, e.y1] {
+                if vy > ry0 && vy < ry1 {
+                    crit.push(vy);
+                }
+            }
+            // Y values where this edge crosses an integer x inside
+            // the row strip. Between two such values the set of
+            // fully covered pixels in a span cannot change.
+            let ya = e.ymin.max(ry0);
+            let yb = e.ymax.min(ry1);
+            if yb > ya && e.x1 != e.x0 {
+                let xa = e.x_at(ya);
+                let xb = e.x_at(yb);
+                let (lo, hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+                let mut k = lo.floor() + 1.0;
+                while k < hi {
+                    let t = (k - e.x0) / (e.x1 - e.x0);
+                    let y = e.y0 + t * (e.y1 - e.y0);
+                    if y > ry0 && y < ry1 {
+                        crit.push(y);
+                    }
+                    k += 1.0;
+                }
+            }
+        }
+        crit.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        crit.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+
+        coverage.iter_mut().for_each(|c| *c = 0.0);
+
+        for pair in crit.windows(2) {
+            let (ya, yb) = (pair[0], pair[1]);
+            let h = yb - ya;
+            if h <= 0.0 {
+                continue;
+            }
+            let ym = (ya + yb) / 2.0;
+            inters.clear();
+            for &i in &active {
+                let e = &edges[i];
+                if ym >= e.ymin && ym < e.ymax {
+                    inters.push((e.x_at(ym), e.delta, i));
+                }
+            }
+            if inters.len() < 2 {
+                continue;
+            }
+            inters.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (li, ri) in spans(&inters, rule) {
+                let el = &edges[li];
+                let er = &edges[ri];
+                let (xa_ya, xa_yb) = (el.x_at(ya), el.x_at(yb));
+                let (xb_ya, xb_yb) = (er.x_at(ya), er.x_at(yb));
+                let lo = xa_ya.min(xa_yb).min(xb_ya).min(xb_yb);
+                let hi = xa_ya.max(xa_yb).max(xb_ya).max(xb_yb);
+                let px0 = (lo.floor() as i32).max(col0);
+                let px1 = (hi.ceil() as i32).min(col1);
+                let mut px = px0;
+                while px < px1 {
+                    let o = (overlap(xa_ya, xb_ya, f64::from(px))
+                        + overlap(xa_yb, xb_yb, f64::from(px)))
+                        * 0.5
+                        * h;
+                    coverage[(px - col0) as usize] += o;
+                    px += 1;
+                }
+            }
+        }
+
+        let mut x = col0;
+        while x < col1 {
+            let c = coverage[(x - col0) as usize];
+            if c <= 1e-9 {
+                x += 1;
+                continue;
+            }
+            if c < 0.999999 {
+                emit_quad(batch, paint, x, x + 1, row, c, false);
+                x += 1;
+                continue;
+            }
+            let run_start = x;
+            while x < col1 && coverage[(x - col0) as usize] >= 0.999999 {
+                x += 1;
+            }
+            emit_span(batch, paint, run_start, x, row);
+        }
+    }
+}
+
+/// Pair sorted intersections into spans. Returns edge index pairs.
+fn spans(inters: &[(f64, i32, usize)], rule: usvg::FillRule) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    match rule {
+        usvg::FillRule::NonZero => {
+            let mut winding: i32 = 0;
+            let mut start: Option<usize> = None;
+            for &(_, delta, ei) in inters {
+                let before = winding;
+                winding += delta;
+                if before == 0 && winding != 0 {
+                    start = Some(ei);
+                } else if before != 0 && winding == 0 {
+                    if let Some(s) = start.take() {
+                        out.push((s, ei));
+                    }
+                }
+            }
+        }
+        usvg::FillRule::EvenOdd => {
+            for pair in inters.chunks_exact(2) {
+                out.push((pair[0].2, pair[1].2));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paint::Paint;
+
+    fn render(polys: &[Subpath], rule: usvg::FillRule, w: u32, h: u32) -> risco::Offscreen {
+        let mut batch = risco::Batch::default();
+        fill_polygons(
+            &mut batch,
+            polys,
+            rule,
+            true,
+            w,
+            h,
+            &Paint::Solid([255, 0, 0, 255]),
+        );
+        let mut target = risco::Offscreen::new(w, h).unwrap();
+        target.clear([0, 0, 0, 255]);
+        target.draw_batch(&batch);
+        target
+    }
+
+    #[test]
+    fn rect_fills_exactly() {
+        let polys = vec![Subpath {
+            points: vec![(2.0, 2.0), (8.0, 2.0), (8.0, 6.0), (2.0, 6.0)],
+            closed: true,
+        }];
+        let t = render(&polys, usvg::FillRule::NonZero, 10, 10);
+        assert_eq!(t.pixel(2, 2), Some([255, 0, 0, 255]));
+        assert_eq!(t.pixel(7, 5), Some([255, 0, 0, 255]));
+        assert_eq!(t.pixel(8, 2), Some([0, 0, 0, 255]));
+        assert_eq!(t.pixel(1, 2), Some([0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn half_pixel_edge_gets_half_coverage() {
+        let polys = vec![Subpath {
+            points: vec![(2.5, 2.0), (8.0, 2.0), (8.0, 6.0), (2.5, 6.0)],
+            closed: true,
+        }];
+        let t = render(&polys, usvg::FillRule::NonZero, 10, 10);
+        let left = t.pixel(2, 3).unwrap();
+        assert!((128..=129).contains(&left[0]), "left {left:?}");
+        assert_eq!(t.pixel(3, 3), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn triangle_coverage_sums_to_area() {
+        let polys = vec![Subpath {
+            points: vec![(1.0, 1.0), (9.0, 1.0), (1.0, 9.0)],
+            closed: true,
+        }];
+        let t = render(&polys, usvg::FillRule::NonZero, 12, 12);
+        let mut sum = 0.0f64;
+        for y in 0..12 {
+            for x in 0..12 {
+                sum += f64::from(t.pixel(x, y).unwrap()[0]) / 255.0;
+            }
+        }
+        // Right triangle legs 8, area 32.
+        assert!((sum - 32.0).abs() < 0.6, "coverage sum {sum}");
+    }
+
+    #[test]
+    fn even_odd_hole() {
+        let outer = Subpath {
+            points: vec![(1.0, 1.0), (9.0, 1.0), (9.0, 9.0), (1.0, 9.0)],
+            closed: true,
+        };
+        let inner = Subpath {
+            points: vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)],
+            closed: true,
+        };
+        let t = render(&[outer, inner], usvg::FillRule::EvenOdd, 10, 10);
+        assert_eq!(t.pixel(2, 2), Some([255, 0, 0, 255]));
+        assert_eq!(t.pixel(5, 5), Some([0, 0, 0, 255]));
+        let t2 = render(
+            &[
+                Subpath {
+                    points: vec![(1.0, 1.0), (9.0, 1.0), (9.0, 9.0), (1.0, 9.0)],
+                    closed: true,
+                },
+                Subpath {
+                    points: vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)],
+                    closed: true,
+                },
+            ],
+            usvg::FillRule::NonZero,
+            10,
+            10,
+        );
+        // Same orientation winding fills the hole under NonZero.
+        assert_eq!(t2.pixel(5, 5), Some([255, 0, 0, 255]));
+    }
+}

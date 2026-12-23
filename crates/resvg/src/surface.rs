@@ -1,0 +1,442 @@
+// Copyright 2026 the Resvg Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+use crate::affine::Affine;
+
+/// A borrowed premultiplied RGBA8 target, drawn into through risco.
+pub struct Surface<'a> {
+    data: &'a mut [u8],
+    width: u32,
+    height: u32,
+}
+
+impl<'a> Surface<'a> {
+    pub fn new(data: &'a mut [u8], width: u32, height: u32) -> Self {
+        Self {
+            data,
+            width,
+            height,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        self.data
+    }
+
+    pub fn zero(&mut self) {
+        self.data.fill(0);
+        // A fresh pixmap in the old backend started zeroed, and
+        // slices handed in by filters may hold stale bytes.
+    }
+
+    pub fn draw_batch(&mut self, batch: &risco::Batch) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        if let Ok(mut target) = risco::SurfaceMut::new(self.data, self.width, self.height, stride) {
+            target.draw_batch(batch);
+        }
+    }
+}
+
+/// An owned premultiplied RGBA8 layer.
+pub struct Layer {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Layer {
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        Some(Self {
+            data: vec![0; len],
+            width,
+            height,
+        })
+    }
+
+    pub fn surface(&mut self) -> Surface<'_> {
+        Surface::new(&mut self.data, self.width, self.height)
+    }
+}
+
+fn risco_blend(mode: usvg::BlendMode) -> Option<risco::BlendMode> {
+    use risco::BlendMode as R;
+    Some(match mode {
+        usvg::BlendMode::Normal => R::SourceOver,
+        usvg::BlendMode::Multiply => R::Multiply,
+        usvg::BlendMode::Screen => R::Screen,
+        usvg::BlendMode::Overlay => R::Overlay,
+        usvg::BlendMode::Darken => R::Darken,
+        usvg::BlendMode::Lighten => R::Lighten,
+        usvg::BlendMode::ColorDodge => R::ColorDodge,
+        usvg::BlendMode::ColorBurn => R::ColorBurn,
+        usvg::BlendMode::HardLight => R::HardLight,
+        usvg::BlendMode::SoftLight => R::SoftLight,
+        usvg::BlendMode::Difference => R::Difference,
+        usvg::BlendMode::Exclusion => R::Exclusion,
+        usvg::BlendMode::Hue
+        | usvg::BlendMode::Saturation
+        | usvg::BlendMode::Color
+        | usvg::BlendMode::Luminosity
+        | usvg::BlendMode::PlusLighter => return None,
+    })
+}
+
+fn lum(c: [f64; 3]) -> f64 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn sat(c: [f64; 3]) -> f64 {
+    c.iter().cloned().fold(f64::MIN, f64::max) - c.iter().cloned().fold(f64::MAX, f64::min)
+}
+
+fn clip_color(c: [f64; 3]) -> [f64; 3] {
+    let l = lum(c);
+    let n = c.iter().cloned().fold(f64::MAX, f64::min);
+    let c = if n < 0.0 {
+        c.map(|v| l + (v - l) * l / (l - n))
+    } else {
+        c
+    };
+    let x = c.iter().cloned().fold(f64::MIN, f64::max);
+    if x > 1.0 {
+        let l2 = lum(c);
+        c.map(|v| l2 + (v - l2) * (1.0 - l2) / (x - l2))
+    } else {
+        c
+    }
+}
+
+fn set_lum(c: [f64; 3], target: f64) -> [f64; 3] {
+    let d = target - lum(c);
+    clip_color(c.map(|v| v + d))
+}
+
+fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] {
+    let mn = c.iter().cloned().fold(f64::MAX, f64::min);
+    let mx = c.iter().cloned().fold(f64::MIN, f64::max);
+    if mx <= mn {
+        return [0.0, 0.0, 0.0];
+    }
+    let mut out = [0.0f64; 3];
+    for (i, &v) in c.iter().enumerate() {
+        out[i] = if v == mn {
+            0.0
+        } else if v == mx {
+            s
+        } else {
+            (v - mn) * s / (mx - mn)
+        };
+    }
+    out
+}
+
+fn nonseparable_blend(mode: usvg::BlendMode, cb: [f64; 3], cs: [f64; 3]) -> [f64; 3] {
+    match mode {
+        usvg::BlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        usvg::BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        usvg::BlendMode::Color => set_lum(cs, lum(cb)),
+        usvg::BlendMode::Luminosity => set_lum(cb, lum(cs)),
+        _ => cs,
+    }
+}
+
+/// Blend one premultiplied source pixel (0..255 floats) over one
+/// premultiplied destination byte pixel.
+fn blend_pixel(
+    dst: [u8; 4],
+    src_premult: [f64; 4],
+    opacity: f64,
+    mode: usvg::BlendMode,
+) -> [u8; 4] {
+    let src_a_byte = src_premult[3].clamp(0.0, 255.0);
+    let a_s = (src_a_byte / 255.0) * opacity;
+    if a_s <= 0.0 {
+        return dst;
+    }
+    if mode == usvg::BlendMode::PlusLighter {
+        let da = f64::from(dst[3]);
+        let mut out = [0u8; 4];
+        for i in 0..3 {
+            let v = src_premult[i] * opacity + f64::from(dst[i]);
+            out[i] = v.round().clamp(0.0, 255.0) as u8;
+        }
+        out[3] = (src_a_byte * opacity + da).round().clamp(0.0, 255.0) as u8;
+        return out;
+    }
+    let a_b = f64::from(dst[3]) / 255.0;
+    let cs: [f64; 3] = if src_a_byte > 0.0 {
+        std::array::from_fn(|i| (src_premult[i] / src_a_byte).clamp(0.0, 1.0))
+    } else {
+        [0.0; 3]
+    };
+    let cb: [f64; 3] = if dst[3] > 0 {
+        std::array::from_fn(|i| f64::from(dst[i]) / f64::from(dst[3]))
+    } else {
+        [0.0; 3]
+    };
+    if let Some(r) = risco_blend(mode) {
+        let out = risco::composite(
+            &r,
+            [cb[0] as f32, cb[1] as f32, cb[2] as f32, a_b as f32],
+            [cs[0] as f32, cs[1] as f32, cs[2] as f32, a_s as f32],
+        );
+        return std::array::from_fn(|i| (out[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    let blended = nonseparable_blend(mode, cb, cs);
+    let a_o = a_s + a_b - a_s * a_b;
+    let mut out = [0u8; 4];
+    for i in 0..3 {
+        let co = a_s * (1.0 - a_b) * cs[i] + a_s * a_b * blended[i] + (1.0 - a_s) * a_b * cb[i];
+        out[i] = (co * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    out[3] = (a_o * 255.0).round().clamp(0.0, 255.0) as u8;
+    out
+}
+
+/// Composite a premultiplied layer over the destination at an
+/// integer offset, with group opacity and blend mode.
+pub fn composite_over(
+    dst: &mut Surface<'_>,
+    src: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dx: i32,
+    dy: i32,
+    opacity: f64,
+    mode: usvg::BlendMode,
+) {
+    let (dw, dh) = (i64::from(dst.width), i64::from(dst.height));
+    let x0 = i64::from(dx).max(0);
+    let y0 = i64::from(dy).max(0);
+    let x1 = (i64::from(dx) + i64::from(src_width)).min(dw);
+    let y1 = (i64::from(dy) + i64::from(src_height)).min(dh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let ddata = dst.data_mut();
+    let dstride = dw as usize * 4;
+    for y in y0..y1 {
+        let sy = (y - i64::from(dy)) as usize;
+        for x in x0..x1 {
+            let sx = (x - i64::from(dx)) as usize;
+            let si = (sy * src_width as usize + sx) * 4;
+            let sp = [
+                f64::from(src[si]),
+                f64::from(src[si + 1]),
+                f64::from(src[si + 2]),
+                f64::from(src[si + 3]),
+            ];
+            if sp[3] <= 0.0 {
+                continue;
+            }
+            let di = y as usize * dstride + x as usize * 4;
+            let dpx = [ddata[di], ddata[di + 1], ddata[di + 2], ddata[di + 3]];
+            let out = blend_pixel(dpx, sp, opacity, mode);
+            ddata[di..di + 4].copy_from_slice(&out);
+        }
+    }
+}
+
+/// Composite a layer through an affine transform (`rest`, mapping
+/// layer pixels to destination pixels, with the layer origin at
+/// `layer_x, layer_y` in rest space), sampling bilinearly.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_transformed(
+    dst: &mut Surface<'_>,
+    layer: &Layer,
+    layer_x: i32,
+    layer_y: i32,
+    rest: Affine,
+    opacity: f64,
+    mode: usvg::BlendMode,
+) {
+    if rest == Affine::IDENTITY {
+        composite_over(
+            dst,
+            &layer.data,
+            layer.width,
+            layer.height,
+            layer_x,
+            layer_y,
+            opacity,
+            mode,
+        );
+        return;
+    }
+    let Some(inv) = rest.inverse() else {
+        return;
+    };
+    // Destination bbox of the transformed layer rect.
+    let corners = [
+        (0.0, 0.0),
+        (f64::from(layer.width), 0.0),
+        (f64::from(layer.width), f64::from(layer.height)),
+        (0.0, f64::from(layer.height)),
+    ];
+    let mut mapped = corners
+        .iter()
+        .map(|&(x, y)| rest.apply(x + f64::from(layer_x), y + f64::from(layer_y)));
+    let first = mapped.next().unwrap();
+    let (mut minx, mut miny) = first;
+    let (mut maxx, mut maxy) = first;
+    for (x, y) in mapped {
+        minx = minx.min(x);
+        miny = miny.min(y);
+        maxx = maxx.max(x);
+        maxy = maxy.max(y);
+    }
+    let x0 = minx.floor().max(0.0) as i32;
+    let y0 = miny.floor().max(0.0) as i32;
+    let x1 = maxx.ceil().min(f64::from(dst.width)) as i32;
+    let y1 = maxy.ceil().min(f64::from(dst.height)) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let sample = |lx: f64, ly: f64| -> [f64; 4] {
+        // Bilinear over premultiplied texels, transparent outside.
+        let u = lx - 0.5;
+        let v = ly - 0.5;
+        let x0 = u.floor();
+        let y0 = v.floor();
+        let fx = u - x0;
+        let fy = v - y0;
+        let texel = |tx: i64, ty: i64| -> [f64; 4] {
+            if tx < 0 || ty < 0 || tx >= i64::from(layer.width) || ty >= i64::from(layer.height) {
+                return [0.0; 4];
+            }
+            let i = ((ty * i64::from(layer.width) + tx) * 4) as usize;
+            [
+                f64::from(layer.data[i]),
+                f64::from(layer.data[i + 1]),
+                f64::from(layer.data[i + 2]),
+                f64::from(layer.data[i + 3]),
+            ]
+        };
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let mix =
+            |a: [f64; 4], b: [f64; 4], t: f64| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+        let top = mix(texel(x0, y0), texel(x0 + 1, y0), fx);
+        let bot = mix(texel(x0, y0 + 1), texel(x0 + 1, y0 + 1), fx);
+        mix(top, bot, fy)
+    };
+
+    let dstride = dst.width as usize * 4;
+    let data = dst.data_mut();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (rx, ry) = inv.apply(f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let (lx, ly) = (rx - f64::from(layer_x), ry - f64::from(layer_y));
+            if lx < 0.0 || ly < 0.0 || lx > f64::from(layer.width) || ly > f64::from(layer.height) {
+                continue;
+            }
+            let sp = sample(lx, ly);
+            if sp[3] <= 0.0 {
+                continue;
+            }
+            let di = y as usize * dstride + x as usize * 4;
+            let dpx = [data[di], data[di + 1], data[di + 2], data[di + 3]];
+            let out = blend_pixel(dpx, sp, opacity, mode);
+            data[di..di + 4].copy_from_slice(&out);
+        }
+    }
+}
+
+fn scale_premult(px: &mut [u8], m: u32) {
+    if m == 255 {
+        return;
+    }
+    if m == 0 {
+        px.fill(0);
+        return;
+    }
+    for c in px.iter_mut() {
+        *c = ((*c as u32 * m + 127) / 255) as u8;
+    }
+}
+
+/// Multiply destination pixels by a per-pixel alpha mask
+/// (one byte per pixel, same dimensions).
+pub fn apply_alpha_mask(dst: &mut Surface<'_>, mask: &[u8]) {
+    let data = dst.data_mut();
+    for (i, chunk) in data.chunks_exact_mut(4).enumerate() {
+        if i >= mask.len() {
+            break;
+        }
+        scale_premult(chunk, u32::from(mask[i]));
+    }
+}
+
+/// Multiply destination pixels by the luminance of a
+/// premultiplied RGBA mask (same dimensions).
+pub fn apply_luminance_mask(dst: &mut Surface<'_>, mask: &[u8]) {
+    let data = dst.data_mut();
+    for (chunk, mpx) in data.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        // Match the old backend: demultiply in f32, take the
+        // luminance, multiply the alpha back in, scale to bytes,
+        // and round up.
+        let a = f32::from(mpx[3]) / 255.0;
+        let lum = if mpx[3] == 0 {
+            0.0
+        } else {
+            let r = f32::from(mpx[0]) / 255.0 / a;
+            let g = f32::from(mpx[1]) / 255.0 / a;
+            let b = f32::from(mpx[2]) / 255.0 / a;
+            (r * 0.2126 + g * 0.7152 + b * 0.0722) * a * 255.0
+        };
+        let m = lum.clamp(0.0, 255.0).ceil() as u32;
+        scale_premult(chunk, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_over_composite_copies_opaque() {
+        let mut dst_data = vec![0u8; 4 * 4];
+        let src: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 128];
+        {
+            let mut dst = Surface::new(&mut dst_data, 2, 1);
+            composite_over(&mut dst, &src, 2, 1, 0, 0, 1.0, usvg::BlendMode::Normal);
+        }
+        assert_eq!(&dst_data[0..4], &[255, 0, 0, 255]);
+        // Half green over transparent black stays premultiplied.
+        assert_eq!(&dst_data[4..8], &[0, 128, 0, 128]);
+    }
+
+    #[test]
+    fn multiply_blend() {
+        let mut dst_data = vec![200u8, 100, 50, 255];
+        let src = vec![30u8, 180, 90, 255];
+        {
+            let mut dst = Surface::new(&mut dst_data, 1, 1);
+            composite_over(&mut dst, &src, 1, 1, 0, 0, 1.0, usvg::BlendMode::Multiply);
+        }
+        assert_eq!(dst_data, vec![24, 71, 18, 255]);
+    }
+
+    #[test]
+    fn alpha_mask_scales() {
+        let mut data = vec![200u8, 100, 50, 255];
+        {
+            let mut s = Surface::new(&mut data, 1, 1);
+            apply_alpha_mask(&mut s, &[128]);
+        }
+        assert_eq!(data, vec![100, 50, 25, 128]);
+    }
+}

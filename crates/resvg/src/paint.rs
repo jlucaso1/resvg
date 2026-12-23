@@ -1,0 +1,653 @@
+// Copyright 2026 the Resvg Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+use crate::affine::Affine;
+
+/// Straight RGBA bytes for one tile: a pattern tile or a decoded image.
+pub struct Tile {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Tile {
+    pub fn from_premultiplied(data: &[u8], width: u32, height: u32) -> Self {
+        let mut out = Vec::with_capacity(data.len());
+        for px in data.chunks_exact(4) {
+            let a = px[3];
+            if a == 255 || a == 0 {
+                out.extend_from_slice(px);
+            } else {
+                let a16 = u16::from(a);
+                let un = |c: u8| ((u16::from(c) * 255 + a16 / 2) / a16).min(255) as u8;
+                out.extend_from_slice(&[un(px[0]), un(px[1]), un(px[2]), a]);
+            }
+        }
+        Self {
+            data: out,
+            width,
+            height,
+        }
+    }
+
+    fn texel(&self, x: i64, y: i64, wrap: bool) -> [f64; 4] {
+        let (w, h) = (i64::from(self.width), i64::from(self.height));
+        let (x, y) = if wrap {
+            (x.rem_euclid(w), y.rem_euclid(h))
+        } else {
+            (x.clamp(0, w - 1), y.clamp(0, h - 1))
+        };
+        let i = ((y * w + x) * 4) as usize;
+        [
+            f64::from(self.data[i]),
+            f64::from(self.data[i + 1]),
+            f64::from(self.data[i + 2]),
+            f64::from(self.data[i + 3]),
+        ]
+    }
+
+    fn sample_nearest(&self, x: f64, y: f64, wrap: bool) -> [u8; 4] {
+        let t = self.texel(x.floor() as i64, y.floor() as i64, wrap);
+        [t[0] as u8, t[1] as u8, t[2] as u8, t[3] as u8]
+    }
+
+    fn sample_bilinear(&self, x: f64, y: f64, wrap: bool) -> [u8; 4] {
+        // Texel centres sit at i + 0.5.
+        let u = x - 0.5;
+        let v = y - 0.5;
+        let x0 = u.floor();
+        let y0 = v.floor();
+        let fx = u - x0;
+        let fy = v - y0;
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let mix =
+            |a: [f64; 4], b: [f64; 4], t: f64| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+        let top = mix(self.texel(x0, y0, wrap), self.texel(x0 + 1, y0, wrap), fx);
+        let bot = mix(
+            self.texel(x0, y0 + 1, wrap),
+            self.texel(x0 + 1, y0 + 1, wrap),
+            fx,
+        );
+        let premult = mix(top, bot, fy);
+        unpremultiply(premult)
+    }
+
+    fn sample_bicubic(&self, x: f64, y: f64, wrap: bool) -> [u8; 4] {
+        // The cubic filter the old backend used for its bicubic
+        // quality: weights over texels -1, 0, +1, +2 around the
+        // sample, evaluated in premultiplied space. The near
+        // weights are (1 + 9t + 27t^2 - 21t^3) / 18 and the far
+        // weights are (7t^3 - 6t^2) / 18, with t the fraction
+        // across the centre texel pair.
+        let near = |t: f64| (1.0 + 9.0 * t + 27.0 * t * t - 21.0 * t * t * t) / 18.0;
+        let far = |t: f64| (7.0 * t * t * t - 6.0 * t * t) / 18.0;
+        let u = x - 0.5;
+        let v = y - 0.5;
+        let x0 = u.floor() as i64;
+        let y0 = v.floor() as i64;
+        let fx = u - x0 as f64;
+        let fy = v - y0 as f64;
+        let wx = [far(1.0 - fx), near(1.0 - fx), near(fx), far(fx)];
+        let wy = [far(1.0 - fy), near(1.0 - fy), near(fy), far(fy)];
+        let mut acc = [0.0f64; 4];
+        for j in 0..4i64 {
+            for i in 0..4i64 {
+                let wgt = wx[i as usize] * wy[j as usize];
+                let t = self.texel(x0 - 1 + i, y0 - 1 + j, wrap);
+                // To premultiplied: rgb * a / 255.
+                let a = t[3] / 255.0;
+                acc[0] += wgt * t[0] * a;
+                acc[1] += wgt * t[1] * a;
+                acc[2] += wgt * t[2] * a;
+                acc[3] += wgt * t[3];
+            }
+        }
+        unpremultiply(acc)
+    }
+}
+
+fn unpremultiply(p: [f64; 4]) -> [u8; 4] {
+    let a = p[3].clamp(0.0, 255.0);
+    if a <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let conv = |c: f64| ((c * 255.0 / a).round().clamp(0.0, 255.0)) as u8;
+    [conv(p[0]), conv(p[1]), conv(p[2]), a.round() as u8]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sampling {
+    Nearest,
+    Bilinear,
+    Bicubic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spread {
+    Pad,
+    Reflect,
+    Repeat,
+}
+
+impl Spread {
+    pub fn apply(self, t: f64) -> f64 {
+        match self {
+            Spread::Pad => t.clamp(0.0, 1.0),
+            Spread::Repeat => t.rem_euclid(1.0),
+            Spread::Reflect => {
+                let m = t.rem_euclid(2.0);
+                if m > 1.0 { 2.0 - m } else { m }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Stop {
+    pub offset: f64,
+    pub color: [u8; 4],
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f64) -> f64 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn mix_stops(a: [u8; 4], b: [u8; 4], t: f64, linear_rgb: bool) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    if linear_rgb {
+        std::array::from_fn(|i| {
+            if i == 3 {
+                let v = f64::from(a[3]) + (f64::from(b[3]) - f64::from(a[3])) * t;
+                v.round().clamp(0.0, 255.0) as u8
+            } else {
+                let ca = srgb_to_linear(f64::from(a[i]) / 255.0);
+                let cb = srgb_to_linear(f64::from(b[i]) / 255.0);
+                let v = linear_to_srgb(ca + (cb - ca) * t) * 255.0;
+                v.round().clamp(0.0, 255.0) as u8
+            }
+        })
+    } else {
+        std::array::from_fn(|i| {
+            let v = f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t;
+            v.round().clamp(0.0, 255.0) as u8
+        })
+    }
+}
+
+fn ramp(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [u8; 4] {
+    if stops.is_empty() {
+        return [0; 4];
+    }
+    let t = spread.apply(t);
+    if t <= stops[0].offset {
+        return stops[0].color;
+    }
+    if t >= stops[stops.len() - 1].offset {
+        return stops[stops.len() - 1].color;
+    }
+    for pair in stops.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t < b.offset {
+            let span = b.offset - a.offset;
+            if span <= 0.0 {
+                return b.color;
+            }
+            return mix_stops(a.color, b.color, (t - a.offset) / span, linear_rgb);
+        }
+        if t == b.offset {
+            // Continue so a later stop at the same offset wins for
+            // t past it, and this stop wins exactly here if it is
+            // the last one at this offset. The windows loop below
+            // handles the rest; fall through by returning on the
+            // segment that ends here when no duplicate follows.
+            let has_dup = stops.iter().filter(|s| s.offset == t).count() > 1;
+            if !has_dup {
+                return b.color;
+            }
+        }
+    }
+    stops[stops.len() - 1].color
+}
+
+/// Gradient parameter of point `(px, py)` for a two-point radial
+/// gradient with focal circle `(fx, fy, fr)` and outer circle
+/// `(cx, cy, r)`, all in gradient space.
+fn radial_t_value(cx: f64, cy: f64, r: f64, fx: f64, fy: f64, fr: f64, px: f64, py: f64) -> f64 {
+    let (dx, dy) = (cx - fx, cy - fy);
+    let (ex, ey) = (px - fx, py - fy);
+    let dr = r - fr;
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = -2.0 * (ex * dx + ey * dy + fr * dr);
+    let c = ex * ex + ey * ey - fr * fr;
+    if dx * dx + dy * dy < 1e-12 {
+        // Concentric: t follows from the distance alone.
+        if dr.abs() < 1e-12 {
+            if c > 0.0 { 1.0 } else { 0.0 }
+        } else {
+            ((ex * ex + ey * ey).sqrt() - fr) / dr
+        }
+    } else if a.abs() < 1e-12 {
+        if b.abs() < 1e-12 {
+            if c > 0.0 { 1.0 } else { 0.0 }
+        } else {
+            -c / b
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            (ex * ex + ey * ey).sqrt() / r.max(1e-12)
+        } else {
+            let sq = disc.sqrt();
+            let t1 = (-b + sq) / (2.0 * a);
+            let t2 = (-b - sq) / (2.0 * a);
+            // Squaring |P - C(t)| = R(t) adds a root with a
+            // negative radius. Keep roots with R(t) >= 0. If both
+            // survive, take the smaller t, the first circle that
+            // reaches the point as the cone grows from the focal
+            // circle.
+            let valid = |t: f64| fr + t * dr >= -1e-9;
+            match (valid(t1), valid(t2)) {
+                (true, true) => t1.min(t2),
+                (true, false) => t1,
+                (false, true) => t2,
+                (false, false) => t1.max(t2),
+            }
+        }
+    }
+}
+
+/// Candidate t values where the ramp changes segment or jumps:
+/// stop offsets, plus spread cycle boundaries.
+fn ramp_candidates(stops: &[Stop], spread: Spread, tmin: f64, tmax: f64) -> Vec<f64> {
+    let mut cand: Vec<f64> = Vec::new();
+    for s in stops {
+        let o = s.offset;
+        match spread {
+            Spread::Pad => cand.push(o),
+            Spread::Repeat => {
+                let n0 = (tmin - o).floor() as i64 - 1;
+                let n1 = (tmax - o).ceil() as i64 + 1;
+                for n in n0..=n1 {
+                    cand.push(o + n as f64);
+                }
+            }
+            Spread::Reflect => {
+                let n0 = ((tmin - o) / 2.0).floor() as i64 - 1;
+                let n1 = ((tmax - o) / 2.0).ceil() as i64 + 1;
+                for n in n0..=n1 {
+                    cand.push(o + 2.0 * n as f64);
+                    cand.push(-o + 2.0 * n as f64);
+                }
+            }
+        }
+    }
+    cand
+}
+
+/// A fill or stroke paint, sampled in device space.
+pub enum Paint {
+    Solid([u8; 4]),
+    Linear {
+        stops: Vec<Stop>,
+        spread: Spread,
+        linear_rgb: bool,
+        /// Maps device points into gradient space.
+        inv: Affine,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
+    Radial {
+        stops: Vec<Stop>,
+        spread: Spread,
+        linear_rgb: bool,
+        inv: Affine,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        fx: f64,
+        fy: f64,
+        fr: f64,
+    },
+    Pattern {
+        tile: Tile,
+        inv: Affine,
+        opacity: f64,
+        sampling: Sampling,
+    },
+    Image {
+        tile: Tile,
+        inv: Affine,
+        sampling: Sampling,
+    },
+}
+
+impl Paint {
+    /// Longest interior span emitted for one quad. Solid paint
+    /// spans whole runs. Pattern and image paint sample one pixel
+    /// at a time with a flat colour.
+    pub fn chunk(&self) -> usize {
+        match self {
+            Paint::Solid(_) => usize::MAX,
+            Paint::Linear { .. } => 8,
+            Paint::Radial { .. } => 4,
+            Paint::Pattern { .. } | Paint::Image { .. } => 1,
+        }
+    }
+
+    pub fn center_flat(&self) -> bool {
+        matches!(self, Paint::Pattern { .. } | Paint::Image { .. })
+    }
+
+    /// Float x positions inside `[x0, x1)` at row `y` where a
+    /// gradient changes segment (a stop position or a spread
+    /// cycle boundary), for linear and radial gradients. Empty
+    /// for other paints. Splitting spans there keeps hard stops
+    /// and repeat discontinuities sharp.
+    pub fn split_xs(&self, y: i32, x0: i32, x1: i32) -> Vec<f64> {
+        if x1 <= x0 {
+            return Vec::new();
+        }
+        let yc = f64::from(y) + 0.5;
+        let mut out: Vec<f64> = Vec::new();
+        match self {
+            Paint::Linear {
+                stops,
+                spread,
+                inv,
+                x1: gx1,
+                y1: gy1,
+                x2: gx2,
+                y2: gy2,
+                ..
+            } => {
+                let (ax, ay) = (gx2 - gx1, gy2 - gy1);
+                let denom = ax * ax + ay * ay;
+                if denom == 0.0 {
+                    return Vec::new();
+                }
+                let t_at = |x: f64| {
+                    let (gx, gy) = inv.apply(x, yc);
+                    ((gx - gx1) * ax + (gy - gy1) * ay) / denom
+                };
+                let (t0, t1) = (t_at(f64::from(x0)), t_at(f64::from(x1)));
+                if t0 == t1 || !t0.is_finite() || !t1.is_finite() {
+                    return Vec::new();
+                }
+                let (tmin, tmax) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
+                for tc in ramp_candidates(stops, *spread, tmin, tmax) {
+                    if tc <= tmin + 1e-9 || tc >= tmax - 1e-9 {
+                        continue;
+                    }
+                    let x = f64::from(x0) + (tc - t0) * f64::from(x1 - x0) / (t1 - t0);
+                    if x > f64::from(x0) && x < f64::from(x1) {
+                        out.push(x);
+                    }
+                }
+            }
+            Paint::Radial {
+                stops,
+                spread,
+                inv,
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                fr,
+                ..
+            } => {
+                // Gradient-space point as a linear function of
+                // device x at this row: G(x) = (a*x + p, b*x + q).
+                let (a, b) = (inv.a, inv.b);
+                let (p, q) = (inv.c * yc + inv.e, inv.d * yc + inv.f);
+                let qa = a * a + b * b;
+                if qa == 0.0 {
+                    return Vec::new();
+                }
+                let t_at =
+                    |x: f64| radial_t_value(*cx, *cy, *r, *fx, *fy, *fr, a * x + p, b * x + q);
+                let mut tmin = f64::INFINITY;
+                let mut tmax = f64::NEG_INFINITY;
+                for i in 0..=16 {
+                    let x = f64::from(x0) + f64::from(x1 - x0) * f64::from(i) / 16.0;
+                    let t = t_at(x);
+                    if t.is_finite() {
+                        tmin = tmin.min(t);
+                        tmax = tmax.max(t);
+                    }
+                }
+                if !tmin.is_finite() || tmax - tmin > 512.0 {
+                    return Vec::new();
+                }
+                let (ddx, ddy) = (cx - fx, cy - fy);
+                let dr = r - fr;
+                for tc in ramp_candidates(stops, *spread, tmin - 1.0, tmax + 1.0) {
+                    let ccx = fx + tc * ddx;
+                    let ccy = fy + tc * ddy;
+                    let rr = fr + tc * dr;
+                    if rr < 0.0 {
+                        continue;
+                    }
+                    // |G(x) - C(tc)|^2 = R(tc)^2, quadratic in x.
+                    let qb = 2.0 * (a * (p - ccx) + b * (q - ccy));
+                    let qc = (p - ccx) * (p - ccx) + (q - ccy) * (q - ccy) - rr * rr;
+                    let disc = qb * qb - 4.0 * qa * qc;
+                    if disc < 0.0 {
+                        continue;
+                    }
+                    let sq = disc.sqrt();
+                    for root in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                        if root > f64::from(x0) && root < f64::from(x1) {
+                            out.push(root);
+                        }
+                    }
+                }
+            }
+            _ => return Vec::new(),
+        }
+        out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        out.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        out
+    }
+
+    pub fn sample_device(&self, x: f64, y: f64) -> [u8; 4] {
+        match self {
+            Paint::Solid(c) => *c,
+            Paint::Linear {
+                stops,
+                spread,
+                linear_rgb,
+                inv,
+                x1,
+                y1,
+                x2,
+                y2,
+            } => {
+                let (gx, gy) = inv.apply(x, y);
+                let (ax, ay) = (x2 - x1, y2 - y1);
+                let denom = ax * ax + ay * ay;
+                if denom == 0.0 {
+                    return stops.last().map_or([0; 4], |s| s.color);
+                }
+                let t = ((gx - x1) * ax + (gy - y1) * ay) / denom;
+                ramp(stops, t, *spread, *linear_rgb)
+            }
+            Paint::Radial {
+                stops,
+                spread,
+                linear_rgb,
+                inv,
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                fr,
+            } => {
+                let (px, py) = inv.apply(x, y);
+                let t = radial_t_value(*cx, *cy, *r, *fx, *fy, *fr, px, py);
+                ramp(stops, t, *spread, *linear_rgb)
+            }
+            Paint::Pattern {
+                tile,
+                inv,
+                opacity,
+                sampling,
+            } => {
+                let (u, v) = inv.apply(x, y);
+                let mut c = sample_tile(tile, u, v, true, *sampling);
+                c[3] = (f64::from(c[3]) * opacity).round().clamp(0.0, 255.0) as u8;
+                c
+            }
+            Paint::Image {
+                tile,
+                inv,
+                sampling,
+            } => {
+                let (u, v) = inv.apply(x, y);
+                sample_tile(tile, u, v, false, *sampling)
+            }
+        }
+    }
+}
+
+fn sample_tile(tile: &Tile, x: f64, y: f64, wrap: bool, sampling: Sampling) -> [u8; 4] {
+    if tile.width == 0 || tile.height == 0 || !x.is_finite() || !y.is_finite() {
+        return [0; 4];
+    }
+    match sampling {
+        Sampling::Nearest => tile.sample_nearest(x, y, wrap),
+        Sampling::Bilinear => tile.sample_bilinear(x, y, wrap),
+        Sampling::Bicubic => tile.sample_bicubic(x, y, wrap),
+    }
+}
+
+/// True when the linear part of `inv` is the identity, meaning
+/// device pixels map to source pixels by translation only. The
+/// old backend forced nearest filtering in that case.
+pub fn is_translation_only(inv: Affine) -> bool {
+    (inv.a - 1.0).abs() < 1e-6
+        && (inv.d - 1.0).abs() < 1e-6
+        && inv.b.abs() < 1e-6
+        && inv.c.abs() < 1e-6
+}
+
+/// Adapter so emission goes through the risco generic paint trait.
+pub struct RiscoPaint<'a>(pub &'a Paint);
+
+impl risco::Paint for RiscoPaint<'_> {
+    fn sample(&self, point: risco::Point) -> risco::Color {
+        self.0.sample_device(f64::from(point.x), f64::from(point.y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stops() -> Vec<Stop> {
+        vec![
+            Stop {
+                offset: 0.0,
+                color: [255, 0, 0, 255],
+            },
+            Stop {
+                offset: 1.0,
+                color: [0, 0, 255, 255],
+            },
+        ]
+    }
+
+    #[test]
+    fn linear_ramp_and_spread() {
+        let p = Paint::Linear {
+            stops: stops(),
+            spread: Spread::Pad,
+            linear_rgb: false,
+            inv: Affine::IDENTITY,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 0.0,
+        };
+        assert_eq!(p.sample_device(0.0, 5.0), [255, 0, 0, 255]);
+        assert_eq!(p.sample_device(10.0, 5.0), [0, 0, 255, 255]);
+        assert_eq!(p.sample_device(5.0, 5.0), [128, 0, 128, 255]);
+        assert_eq!(p.sample_device(-3.0, 0.0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn radial_concentric() {
+        let p = Paint::Radial {
+            stops: stops(),
+            spread: Spread::Pad,
+            linear_rgb: false,
+            inv: Affine::IDENTITY,
+            cx: 0.0,
+            cy: 0.0,
+            r: 10.0,
+            fx: 0.0,
+            fy: 0.0,
+            fr: 0.0,
+        };
+        assert_eq!(p.sample_device(0.0, 0.0), [255, 0, 0, 255]);
+        assert_eq!(p.sample_device(10.0, 0.0), [0, 0, 255, 255]);
+        assert_eq!(p.sample_device(5.0, 0.0), [128, 0, 128, 255]);
+    }
+
+    #[test]
+    fn repeat_spread_wraps() {
+        assert!((Spread::Repeat.apply(1.25) - 0.25).abs() < 1e-9);
+        assert!((Spread::Reflect.apply(1.25) - 0.75).abs() < 1e-9);
+        assert!((Spread::Reflect.apply(2.25) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn linear_split_xs_repeat_cycles() {
+        // Device x in [30, 270] maps to gradient x in [0, 1] with
+        // the gradient vector from 0.4 to 0.6, so t runs -2..3.
+        let p = Paint::Linear {
+            stops: stops(),
+            spread: Spread::Repeat,
+            linear_rgb: false,
+            inv: Affine {
+                a: 1.0 / 240.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0 / 240.0,
+                e: -0.125,
+                f: -0.125,
+            },
+            x1: 0.4,
+            y1: 0.0,
+            x2: 0.6,
+            y2: 0.0,
+        };
+        let splits = p.split_xs(150, 30, 270);
+        let expect = [78.0, 126.0, 174.0, 222.0];
+        assert_eq!(splits.len(), expect.len(), "splits {splits:?}");
+        for (got, want) in splits.iter().zip(expect.iter()) {
+            assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+        }
+        // Just inside the right edge of the cycle ending at 174
+        // the colour is near black, just past it near white.
+        let inside = p.sample_device(173.999, 150.5);
+        let outside = p.sample_device(174.001, 150.5);
+        assert!(inside[0] < 10, "inside {inside:?}");
+        assert!(outside[0] > 245, "outside {outside:?}");
+    }
+}
