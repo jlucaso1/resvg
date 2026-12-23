@@ -774,15 +774,15 @@ fn chop_cubic_at2(src: &[Pt; 4], t: NFE, dst: &mut [Pt]) {
     dst[6] = src[3];
 }
 
-fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<NFE> {
-    if numer < 0.0 {
-        numer = -numer;
+fn valid_unit_divide(mut num_val: f32, mut denom: f32) -> Option<NFE> {
+    if num_val < 0.0 {
+        num_val = -num_val;
         denom = -denom;
     }
-    if denom == 0.0 || numer == 0.0 || numer >= denom {
+    if denom == 0.0 || num_val == 0.0 || num_val >= denom {
         return None;
     }
-    NFE::new(numer / denom)
+    NFE::new(num_val / denom)
 }
 
 fn find_quad_max_curvature(src: &[Pt; 3]) -> NF {
@@ -791,20 +791,20 @@ fn find_quad_max_curvature(src: &[Pt; 3]) -> NF {
     let bx = src[0].x - src[1].x - src[1].x + src[2].x;
     let by = src[0].y - src[1].y - src[1].y + src[2].y;
 
-    let mut numer = -(ax * bx + ay * by);
+    let mut num_val = -(ax * bx + ay * by);
     let mut denom = bx * bx + by * by;
     if denom < 0.0 {
-        numer = -numer;
+        num_val = -num_val;
         denom = -denom;
     }
 
-    if numer <= 0.0 {
+    if num_val <= 0.0 {
         return NF::ZERO;
     }
-    if numer >= denom {
+    if num_val >= denom {
         return NF::ONE;
     }
-    NF::new(numer / denom).unwrap()
+    NF::new(num_val / denom).unwrap()
 }
 
 fn eval_quad_at(src: &[Pt; 3], t: NF) -> Pt {
@@ -2158,9 +2158,9 @@ impl Stroker {
 
         quad_points.opposite_tangents = false;
         let ab0 = start - end;
-        let mut numer_a = b_len.cross(ab0);
-        let numer_b = a_len.cross(ab0);
-        if (numer_a >= 0.0) == (numer_b >= 0.0) {
+        let mut num_a = b_len.cross(ab0);
+        let num_b = a_len.cross(ab0);
+        if (num_a >= 0.0) == (num_b >= 0.0) {
             let dist1 = pt_to_line(start, end, quad_points.tangent_end);
             let dist2 = pt_to_line(end, start, quad_points.tangent_start);
             if dist1.max(dist2) <= self.inv_res_scale_squared {
@@ -2169,14 +2169,14 @@ impl Stroker {
             return ResultType::Split;
         }
 
-        numer_a /= denom;
-        let valid_divide = numer_a > numer_a - 1.0;
+        num_a /= denom;
+        let valid_divide = num_a > num_a - 1.0;
         if valid_divide {
             if intersect_ray_type == IntersectRayType::CtrlPt {
                 quad_points.quad[1].x =
-                    start.x * (1.0 - numer_a) + quad_points.tangent_start.x * numer_a;
+                    start.x * (1.0 - num_a) + quad_points.tangent_start.x * num_a;
                 quad_points.quad[1].y =
-                    start.y * (1.0 - numer_a) + quad_points.tangent_start.y * numer_a;
+                    start.y * (1.0 - num_a) + quad_points.tangent_start.y * num_a;
             }
             return ResultType::Quad;
         }
@@ -2743,9 +2743,9 @@ fn quad_in_line(quad: &[Pt; 3]) -> bool {
 fn pt_to_line(pt: Pt, line_start: Pt, line_end: Pt) -> f32 {
     let dxy = line_end - line_start;
     let ab0 = pt - line_start;
-    let numer = dxy.dot(ab0);
+    let num_val = dxy.dot(ab0);
     let denom = dxy.dot(dxy);
-    let t = numer / denom;
+    let t = num_val / denom;
     if t >= 0.0 && t <= 1.0 {
         let hit = Pt::from_xy(
             line_start.x * (1.0 - t) + line_end.x * t,
