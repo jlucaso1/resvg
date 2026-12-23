@@ -13,11 +13,11 @@ pub struct Tile {
     pub height: u32,
 }
 
-fn mad32(f: f32, m: f32, a: f32) -> f32 {
+pub(crate) fn mad32(f: f32, m: f32, a: f32) -> f32 {
     f * m + a
 }
 
-fn fract32(v: f32) -> f32 {
+pub(crate) fn fract32(v: f32) -> f32 {
     v - v.floor()
 }
 

@@ -1,8 +1,6 @@
 // Copyright 2026 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::affine::Affine;
-
 /// A borrowed premultiplied RGBA8 target, drawn into through risco.
 pub struct Surface<'a> {
     data: &'a mut [u8],
@@ -365,20 +363,60 @@ pub fn composite_over(
     }
 }
 
+fn layer_texel(data: &[u8], width: u32, height: u32, x: f32, y: f32) -> [f32; 4] {
+    const FACTOR: f32 = 1.0 / 255.0;
+    let cx = x.max(0.0).min(f32::from_bits((width as f32).to_bits() - 1));
+    let cy = y
+        .max(0.0)
+        .min(f32::from_bits((height as f32).to_bits() - 1));
+    let ix = (cx as i32).clamp(0, width as i32 - 1) as usize;
+    let iy = (cy as i32).clamp(0, height as i32 - 1) as usize;
+    let i = (iy * width as usize + ix) * 4;
+    [
+        f32::from(data[i]) * FACTOR,
+        f32::from(data[i + 1]) * FACTOR,
+        f32::from(data[i + 2]) * FACTOR,
+        f32::from(data[i + 3]) * FACTOR,
+    ]
+}
+
+fn layer_bilinear(data: &[u8], width: u32, height: u32, u: f32, v: f32) -> [f32; 4] {
+    let fx = crate::paint::fract32(u + 0.5);
+    let fy = crate::paint::fract32(v + 0.5);
+    let wx = [1.0 - fx, fx];
+    let wy = [1.0 - fy, fy];
+    let mut acc = [0.0f32; 4];
+    let mut sy = v + -0.5;
+    for j in 0..2 {
+        let mut sx = u + -0.5;
+        for i in 0..2 {
+            let t = layer_texel(data, width, height, sx, sy);
+            let w = wx[i] * wy[j];
+            for c in 0..4 {
+                acc[c] = crate::paint::mad32(w, t[c], acc[c]);
+            }
+            sx += 1.0;
+        }
+        sy += 1.0;
+    }
+    acc
+}
+
 /// Composite a layer through an affine transform (`rest`, mapping
 /// layer pixels to destination pixels, with the layer origin at
-/// `layer_x, layer_y` in rest space), sampling bilinearly.
+/// `layer_x, layer_y` in rest space), sampling bilinearly in f32
+/// like the old backend pattern shader.
 #[allow(clippy::too_many_arguments)]
 pub fn composite_transformed(
     dst: &mut Surface<'_>,
     layer: &Layer,
     layer_x: i32,
     layer_y: i32,
-    rest: Affine,
+    rest: usvg::Transform,
     opacity: f64,
     mode: usvg::BlendMode,
 ) {
-    if rest == Affine::IDENTITY {
+    if rest.is_identity() {
         composite_over(
             dst,
             &layer.data,
@@ -394,71 +432,49 @@ pub fn composite_transformed(
     if layer.width == 0 || layer.height == 0 {
         return;
     }
-    let Some(inv) = rest.inverse() else {
+    // Combined shader transform in f32, as in the old backend:
+    // the layer origin translation post-concatenated with
+    // `rest`, then inverted.
+    let combined =
+        usvg::Transform::from_translate(layer_x as f32, layer_y as f32).post_concat(rest);
+    let Some(inv) = combined.invert() else {
         return;
     };
-    // Destination bbox of the transformed layer rect.
-    let corners = [
-        (0.0, 0.0),
-        (f64::from(layer.width), 0.0),
-        (f64::from(layer.width), f64::from(layer.height)),
-        (0.0, f64::from(layer.height)),
+    // Transformed layer rect corners, mapped in f32 like the
+    // old backend mapped the rect path points.
+    let rect_corners = [
+        (layer_x as f32, layer_y as f32),
+        ((layer_x + layer.width as i32) as f32, layer_y as f32),
+        (
+            (layer_x + layer.width as i32) as f32,
+            (layer_y + layer.height as i32) as f32,
+        ),
+        (layer_x as f32, (layer_y + layer.height as i32) as f32),
     ];
-    let mut mapped = corners
-        .iter()
-        .map(|&(x, y)| rest.apply(x + f64::from(layer_x), y + f64::from(layer_y)));
-    let first = mapped.next().unwrap();
-    let (mut minx, mut miny) = first;
-    let (mut maxx, mut maxy) = first;
-    for (x, y) in mapped {
-        minx = minx.min(x);
-        miny = miny.min(y);
-        maxx = maxx.max(x);
-        maxy = maxy.max(y);
+    let mut rect_points: Vec<(f64, f64)> = Vec::with_capacity(4);
+    let (mut minx, mut miny) = (f32::INFINITY, f32::INFINITY);
+    let (mut maxx, mut maxy) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &(cx, cy) in &rect_corners {
+        let mut p = usvg::Point::from_xy(cx, cy);
+        rest.map_point(&mut p);
+        minx = minx.min(p.x);
+        miny = miny.min(p.y);
+        maxx = maxx.max(p.x);
+        maxy = maxy.max(p.y);
+        rect_points.push((f64::from(p.x), f64::from(p.y)));
     }
     let x0 = minx.floor().max(0.0) as i32;
     let y0 = miny.floor().max(0.0) as i32;
-    let x1 = maxx.ceil().min(f64::from(dst.width)) as i32;
-    let y1 = maxy.ceil().min(f64::from(dst.height)) as i32;
+    let x1 = maxx.ceil().min(dst.width as f32) as i32;
+    let y1 = maxy.ceil().min(dst.height as f32) as i32;
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let sample = |lx: f64, ly: f64| -> [f64; 4] {
-        // Bilinear over premultiplied texels, clamped at the edges.
-        let u = lx - 0.5;
-        let v = ly - 0.5;
-        let x0 = u.floor();
-        let y0 = v.floor();
-        let fx = u - x0;
-        let fy = v - y0;
-        let texel = |tx: i64, ty: i64| -> [f64; 4] {
-            // Pad spread, as in the old backend layer shader:
-            // samples outside the layer clamp to the edge texel.
-            let tx = tx.clamp(0, i64::from(layer.width) - 1);
-            let ty = ty.clamp(0, i64::from(layer.height) - 1);
-            let i = ((ty * i64::from(layer.width) + tx) * 4) as usize;
-            [
-                f64::from(layer.data[i]),
-                f64::from(layer.data[i + 1]),
-                f64::from(layer.data[i + 2]),
-                f64::from(layer.data[i + 3]),
-            ]
-        };
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let mix =
-            |a: [f64; 4], b: [f64; 4], t: f64| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-        let top = mix(texel(x0, y0), texel(x0 + 1, y0), fx);
-        let bot = mix(texel(x0, y0 + 1), texel(x0 + 1, y0 + 1), fx);
-        mix(top, bot, fy)
-    };
 
     // Antialiased boundary coverage of the transformed layer
     // rect, as a pattern fill of the rect would produce.
     let rect_poly = crate::flatten::Subpath {
-        points: corners
-            .iter()
-            .map(|&(x, y)| rest.apply(x + f64::from(layer_x), y + f64::from(layer_y)))
-            .collect(),
+        points: rect_points,
         closed: true,
     };
     let (cov_data, cov_w, cov_ox, cov_oy) =
@@ -477,18 +493,21 @@ pub fn composite_transformed(
     let data = dst.data_mut();
     for y in y0..y1 {
         for x in x0..x1 {
-            let (rx, ry) = inv.apply(f64::from(x) + 0.5, f64::from(y) + 0.5);
-            let (lx, ly) = (rx - f64::from(layer_x), ry - f64::from(layer_y));
             let cov = coverage_at(x, y);
             if cov <= 0.0 {
                 continue;
             }
-            let mut sp = sample(lx, ly);
-            if sp[3] <= 0.0 {
+            let xf = x as f32 + 0.5;
+            let yf = y as f32 + 0.5;
+            let u = crate::paint::mad32(xf, inv.sx, crate::paint::mad32(yf, inv.kx, inv.tx));
+            let v = crate::paint::mad32(xf, inv.ky, crate::paint::mad32(yf, inv.sy, inv.ty));
+            let sp32 = layer_bilinear(&layer.data, layer.width, layer.height, u, v);
+            if sp32[3] <= 0.0 {
                 continue;
             }
-            for c in &mut sp {
-                *c *= cov;
+            let sp: [f64; 4] = std::array::from_fn(|i| f64::from(sp32[i]) * 255.0 * cov);
+            if sp[3] <= 0.0 {
+                continue;
             }
             let di = y as usize * dstride + x as usize * 4;
             let dpx = [data[di], data[di + 1], data[di + 2], data[di + 3]];

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::OptionLog;
-use crate::affine::Affine;
 use crate::surface::{Layer, Surface, composite_transformed};
 
 pub struct Context {
@@ -84,7 +83,7 @@ fn render_group(
         &layer,
         ibbox.x(),
         ibbox.y(),
-        Affine::from_transform(rest),
+        rest,
         f64::from(group.opacity().get()),
         group.blend_mode(),
     );
