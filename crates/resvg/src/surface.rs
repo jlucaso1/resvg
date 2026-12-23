@@ -341,6 +341,49 @@ pub fn composite_over(
     }
     let ddata = dst.data_mut();
     let dstride = dw as usize * 4;
+    if mode == usvg::BlendMode::Normal && (0.0..=1.0).contains(&opacity) {
+        if opacity == 0.0 {
+            return;
+        }
+        // Same arithmetic as the normal case of `blend_pixel`,
+        // without the per-pixel mode dispatch and f64 alpha
+        // check. At opacity 1 an opaque source pixel copies
+        // verbatim because the byte round trip through 1/255
+        // and back is exact (see the unit test).
+        let sx0 = (x0 - i64::from(dx)) as usize;
+        let sx1 = (x1 - i64::from(dx)) as usize;
+        let last_src = ((y1 - 1 - i64::from(dy)) as usize * src_width as usize + sx1) * 4;
+        let last_dst = (y1 - 1) as usize * dstride + x1 as usize * 4;
+        if src.len() >= last_src && ddata.len() >= last_dst {
+            const FACTOR: f32 = 1.0 / 255.0;
+            let opacity32 = opacity as f32;
+            for y in y0..y1 {
+                let sy = (y - i64::from(dy)) as usize;
+                let src_row = &src
+                    [sy * src_width as usize * 4 + sx0 * 4..sy * src_width as usize * 4 + sx1 * 4];
+                let dst_row = &mut ddata[y as usize * dstride + x0 as usize * 4
+                    ..y as usize * dstride + x1 as usize * 4];
+                for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    if sp[3] == 0 {
+                        continue;
+                    }
+                    if opacity == 1.0 && sp[3] == 255 {
+                        dp.copy_from_slice(sp);
+                        continue;
+                    }
+                    let sa = (f32::from(sp[3]) * FACTOR) * opacity32;
+                    let inv_sa = 1.0 - sa;
+                    for c in 0..4 {
+                        let s = (f32::from(sp[c]) * FACTOR) * opacity32;
+                        let d = f32::from(dp[c]) * FACTOR;
+                        let out = d.mul_add(inv_sa, s);
+                        dp[c] = (out.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+                    }
+                }
+            }
+            return;
+        }
+    }
     for y in y0..y1 {
         let sy = (y - i64::from(dy)) as usize;
         for x in x0..x1 {
@@ -611,6 +654,74 @@ mod tests {
             composite_over(&mut dst, &src, 1, 1, 0, 0, 1.0, usvg::BlendMode::Multiply);
         }
         assert_eq!(dst_data, vec![24, 71, 18, 255]);
+    }
+
+    #[test]
+    fn byte_round_trip_through_255_is_exact() {
+        for v in 0..=255u8 {
+            let s = f32::from(v) * (1.0 / 255.0);
+            assert_eq!((s.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8, v);
+        }
+    }
+
+    #[test]
+    fn normal_composite_matches_blend_pixel() {
+        // Deterministic pseudo-random source and destination
+        // bytes, composited at an offset. Every output pixel
+        // must match the general `blend_pixel` path byte for
+        // byte at each opacity.
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let (sw, sh) = (13u32, 7u32);
+        let src: Vec<u8> = (0..sw * sh * 4).map(|_| next()).collect();
+        let (dw, dh) = (19u32, 11u32);
+        let base: Vec<u8> = (0..dw * dh * 4).map(|_| next()).collect();
+        for opacity in [1.0f64, 0.65, 0.35, 0.0] {
+            let mut data = base.clone();
+            {
+                let mut dst = Surface::new(&mut data, dw, dh);
+                composite_over(
+                    &mut dst,
+                    &src,
+                    sw,
+                    sh,
+                    3,
+                    2,
+                    opacity,
+                    usvg::BlendMode::Normal,
+                );
+            }
+            for y in 0..dh {
+                for x in 0..dw {
+                    let di = ((y * dw + x) * 4) as usize;
+                    let want = if x >= 3 && y >= 2 && x < 3 + sw && y < 2 + sh {
+                        let si = (((y - 2) * sw + (x - 3)) * 4) as usize;
+                        let sp = [
+                            f64::from(src[si]),
+                            f64::from(src[si + 1]),
+                            f64::from(src[si + 2]),
+                            f64::from(src[si + 3]),
+                        ];
+                        if sp[3] <= 0.0 {
+                            base[di..di + 4].try_into().unwrap()
+                        } else {
+                            blend_pixel(
+                                base[di..di + 4].try_into().unwrap(),
+                                sp,
+                                opacity,
+                                usvg::BlendMode::Normal,
+                            )
+                        }
+                    } else {
+                        base[di..di + 4].try_into().unwrap()
+                    };
+                    assert_eq!(&data[di..di + 4], &want, "pixel at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]
