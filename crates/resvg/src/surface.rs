@@ -95,63 +95,46 @@ fn risco_blend(mode: usvg::BlendMode) -> Option<risco::BlendMode> {
     })
 }
 
-fn lum(c: [f64; 3]) -> f64 {
-    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+fn lum32(c: [f32; 3]) -> f32 {
+    c[0] * 0.30 + c[1] * 0.59 + c[2] * 0.11
 }
 
-fn sat(c: [f64; 3]) -> f64 {
-    c.iter().cloned().fold(f64::MIN, f64::max) - c.iter().cloned().fold(f64::MAX, f64::min)
+fn sat32(c: [f32; 3]) -> f32 {
+    c.iter().cloned().fold(f32::MIN, f32::max) - c.iter().cloned().fold(f32::MAX, f32::min)
 }
 
-fn clip_color(c: [f64; 3]) -> [f64; 3] {
-    let l = lum(c);
-    let n = c.iter().cloned().fold(f64::MAX, f64::min);
-    let c = if n < 0.0 {
-        c.map(|v| l + (v - l) * l / (l - n))
-    } else {
-        c
-    };
-    let x = c.iter().cloned().fold(f64::MIN, f64::max);
-    if x > 1.0 {
-        let l2 = lum(c);
-        c.map(|v| l2 + (v - l2) * (1.0 - l2) / (x - l2))
-    } else {
-        c
-    }
-}
-
-fn set_lum(c: [f64; 3], target: f64) -> [f64; 3] {
-    let d = target - lum(c);
-    clip_color(c.map(|v| v + d))
-}
-
-fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] {
-    let mn = c.iter().cloned().fold(f64::MAX, f64::min);
-    let mx = c.iter().cloned().fold(f64::MIN, f64::max);
-    if mx <= mn {
+fn set_sat32(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mn = c.iter().cloned().fold(f32::MAX, f32::min);
+    let mx = c.iter().cloned().fold(f32::MIN, f32::max);
+    let satv = mx - mn;
+    if satv == 0.0 {
         return [0.0, 0.0, 0.0];
     }
-    let mut out = [0.0f64; 3];
-    for (i, &v) in c.iter().enumerate() {
-        out[i] = if v == mn {
-            0.0
-        } else if v == mx {
-            s
-        } else {
-            (v - mn) * s / (mx - mn)
-        };
-    }
-    out
+    c.map(|v| (v - mn) * s / satv)
 }
 
-fn nonseparable_blend(mode: usvg::BlendMode, cb: [f64; 3], cs: [f64; 3]) -> [f64; 3] {
-    match mode {
-        usvg::BlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
-        usvg::BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
-        usvg::BlendMode::Color => set_lum(cs, lum(cb)),
-        usvg::BlendMode::Luminosity => set_lum(cb, lum(cs)),
-        _ => cs,
-    }
+fn set_lum32(c: [f32; 3], target: f32) -> [f32; 3] {
+    let d = target - lum32(c);
+    c.map(|v| v + d)
+}
+
+fn clip_color32(c: [f32; 3], alpha: f32) -> [f32; 3] {
+    let l = lum32(c);
+    let mn = c.iter().cloned().fold(f32::MAX, f32::min);
+    let mx = c.iter().cloned().fold(f32::MIN, f32::max);
+    c.map(|v| {
+        let mut v = if mx >= 0.0 {
+            v
+        } else {
+            l + (v - l) * l / (l - mn)
+        };
+        v = if mx > alpha {
+            l + (v - l) * (alpha - l) / (mx - l)
+        } else {
+            v
+        };
+        v.max(0.0)
+    })
 }
 
 /// Blend one premultiplied source pixel (0..255 floats) over one
@@ -197,6 +180,51 @@ fn blend_pixel(
             .clamp(0.0, 255.0) as u8;
         return out;
     }
+    if matches!(
+        mode,
+        usvg::BlendMode::Hue
+            | usvg::BlendMode::Saturation
+            | usvg::BlendMode::Color
+            | usvg::BlendMode::Luminosity
+    ) {
+        // Non-separable modes in premultiplied f32, following
+        // the old backend blend stages for premul inputs.
+        const FACTOR: f32 = 1.0 / 255.0;
+        let opacity32 = opacity as f32;
+        let s: [f32; 4] = std::array::from_fn(|i| (src_premult[i] as f32 * FACTOR) * opacity32);
+        let d: [f32; 4] = std::array::from_fn(|i| f32::from(dst[i]) * FACTOR);
+        let (r, g, b, a) = (s[0], s[1], s[2], s[3]);
+        let (dr, dg, db, da) = (d[0], d[1], d[2], d[3]);
+        let mut rr: [f32; 3] = match mode {
+            usvg::BlendMode::Hue => [r * a, g * a, b * a],
+            usvg::BlendMode::Saturation | usvg::BlendMode::Luminosity => [dr * a, dg * a, db * a],
+            usvg::BlendMode::Color => [r * da, g * da, b * da],
+            _ => unreachable!(),
+        };
+        rr = match mode {
+            usvg::BlendMode::Hue => {
+                let rr = set_sat32(rr, sat32([dr, dg, db]) * a);
+                set_lum32(rr, lum32([dr, dg, db]) * a)
+            }
+            usvg::BlendMode::Saturation => {
+                let rr = set_sat32(rr, sat32([r, g, b]) * da);
+                set_lum32(rr, lum32([dr, dg, db]) * a)
+            }
+            usvg::BlendMode::Color => set_lum32(rr, lum32([dr, dg, db]) * a),
+            usvg::BlendMode::Luminosity => set_lum32(rr, lum32([r, g, b]) * da),
+            _ => unreachable!(),
+        };
+        rr = clip_color32(rr, a * da);
+        let inv = |v: f32| 1.0 - v;
+        let out_a = a + da - a * da;
+        let mut out = [0u8; 4];
+        for i in 0..3 {
+            let v = s[i] * inv(da) + d[i] * inv(a) + rr[i];
+            out[i] = (v.max(0.0).min(1.0) * 255.0).round_ties_even() as u8;
+        }
+        out[3] = (out_a.max(0.0).min(1.0) * 255.0).round_ties_even() as u8;
+        return out;
+    }
     let a_b = f64::from(dst[3]) / 255.0;
     let cs: [f64; 3] = if src_a_byte > 0.0 {
         std::array::from_fn(|i| (src_premult[i] / src_a_byte).clamp(0.0, 1.0))
@@ -208,23 +236,13 @@ fn blend_pixel(
     } else {
         [0.0; 3]
     };
-    if let Some(r) = risco_blend(mode) {
-        let out = risco::composite(
-            &r,
-            [cb[0] as f32, cb[1] as f32, cb[2] as f32, a_b as f32],
-            [cs[0] as f32, cs[1] as f32, cs[2] as f32, a_s as f32],
-        );
-        return std::array::from_fn(|i| (out[i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8);
-    }
-    let blended = nonseparable_blend(mode, cb, cs);
-    let a_o = a_s + a_b - a_s * a_b;
-    let mut out = [0u8; 4];
-    for i in 0..3 {
-        let co = a_s * (1.0 - a_b) * cs[i] + a_s * a_b * blended[i] + (1.0 - a_s) * a_b * cb[i];
-        out[i] = (co * 255.0).round_ties_even().clamp(0.0, 255.0) as u8;
-    }
-    out[3] = (a_o * 255.0).round_ties_even().clamp(0.0, 255.0) as u8;
-    out
+    let r = risco_blend(mode).expect("separable mode");
+    let out = risco::composite(
+        &r,
+        [cb[0] as f32, cb[1] as f32, cb[2] as f32, a_b as f32],
+        [cs[0] as f32, cs[1] as f32, cs[2] as f32, a_s as f32],
+    );
+    std::array::from_fn(|i| (out[i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8)
 }
 
 /// Composite a premultiplied layer over the destination at an
