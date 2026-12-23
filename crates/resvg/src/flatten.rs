@@ -355,7 +355,18 @@ fn split_cubic_at(
 /// tiny-skia scan converter does. Points are scaled integers
 /// divided by 256, returned as f64 device coordinates.
 pub fn flatten_path_tiny(path: &usvg::geom::path::Path, ts: Affine) -> Vec<Subpath> {
-    let map = |p: usvg::Point| ts.apply(f64::from(p.x), f64::from(p.y));
+    // Map through the transform in f32, as the old backend's
+    // path transform did, so device points quantize to the
+    // same 1/256 units.
+    let (sx, ky, kx, sy, tx, ty) = (
+        ts.a as f32, ts.b as f32, ts.c as f32, ts.d as f32, ts.e as f32, ts.f as f32,
+    );
+    let map = |p: usvg::Point| {
+        (
+            f64::from(p.x * sx + p.y * kx + tx),
+            f64::from(p.x * ky + p.y * sy + ty),
+        )
+    };
     let to_f64 = |pts: &[(i64, i64)]| -> Vec<(f64, f64)> {
         pts.iter()
             .map(|&(x, y)| (x as f64 / 256.0, y as f64 / 256.0))
