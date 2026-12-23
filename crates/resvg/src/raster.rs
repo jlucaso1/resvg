@@ -228,11 +228,180 @@ impl FillSink for SampledSink<'_> {
     }
 }
 
+struct SSeg {
+    top: i32,
+    bottom: i32,
+    slope: i64,
+    x_top: i64,
+    delta: i32,
+}
+
+fn seg_x_sub(seg: &SSeg, sy: i32) -> i32 {
+    let x = seg.x_top + seg.slope * i64::from(sy - seg.top);
+    ((x + 32768) >> 16) as i32
+}
+
+/// 4x4 supersampled scan conversion matching tiny-skia coverage.
+fn fill_supersampled<S: FillSink>(
+    sink: &mut S,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    col0: i32,
+    col1: i32,
+    row0: i32,
+    row1: i32,
+) {
+    let mut segs: Vec<SSeg> = Vec::new();
+    for sub in polys {
+        let pts = &sub.points;
+        if pts.len() < 2 {
+            continue;
+        }
+        let n = pts.len();
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+                continue;
+            }
+            let mut x0 = (a.0 * 256.0) as i32;
+            let mut y0 = (a.1 * 256.0) as i32;
+            let mut x1 = (b.0 * 256.0) as i32;
+            let mut y1 = (b.1 * 256.0) as i32;
+            if (x0, y0) == (x1, y1) || y0 == y1 {
+                continue;
+            }
+            let delta = if y1 > y0 { 1 } else { -1 };
+            if delta < 0 {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+            }
+            let top = (y0 + 32) >> 6;
+            let bottom = (y1 + 32) >> 6;
+            if top == bottom {
+                continue;
+            }
+            let slope = (((i64::from(x1 - x0)) << 16) / i64::from(y1 - y0))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+            let dy_adj = i64::from((top << 6) + 32 - y0);
+            let x_top_scaled = i64::from(x0) + ((slope * dy_adj) >> 16);
+            segs.push(SSeg {
+                top,
+                bottom,
+                slope,
+                x_top: x_top_scaled << 10,
+                delta,
+            });
+        }
+    }
+    if segs.is_empty() {
+        return;
+    }
+    let cols = (col1 - col0) as usize;
+    let rows = (row1 - row0) as usize;
+    let mut alpha = vec![0u8; cols * rows];
+
+    let add_catch = |acc: &mut [u8], idx: usize, v: u8| {
+        let tmp = u16::from(acc[idx]) + u16::from(v);
+        acc[idx] = if tmp >= 256 { 255 } else { tmp as u8 };
+    };
+
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    order.sort_by_key(|&i| segs[i].top);
+    let sy0 = row0 * 4;
+    let sy1 = row1 * 4;
+    let mut active: Vec<usize> = Vec::new();
+    let mut next = 0usize;
+    let mut inters: Vec<(f64, i32, usize)> = Vec::new();
+    let mut keyed: Vec<(i64, i32, usize)> = Vec::new();
+    for sy in sy0..sy1 {
+        while next < order.len() && segs[order[next]].top <= sy {
+            active.push(order[next]);
+            next += 1;
+        }
+        active.retain(|&i| segs[i].bottom > sy);
+        if active.is_empty() {
+            continue;
+        }
+        let py = sy / 4;
+        let s = sy % 4;
+        let max_value: u8 = (64 - ((s + 1) >> 2)) as u8;
+        keyed.clear();
+        for &i in &active {
+            let seg = &segs[i];
+            let x = seg.x_top + seg.slope * i64::from(sy - seg.top);
+            keyed.push((x, seg.delta, i));
+        }
+        keyed.sort_by_key(|k| k.0);
+        inters.clear();
+        inters.extend(keyed.iter().map(|k| (0.0, k.1, k.2)));
+        let row_off = ((py - row0) as usize) * cols;
+        for (li, ri) in spans(&inters, rule) {
+            let xl = seg_x_sub(&segs[li], sy).max(col0 * 4);
+            let xr = seg_x_sub(&segs[ri], sy).min(col1 * 4);
+            if xr <= xl {
+                continue;
+            }
+            let fb = xl & 3;
+            let fe = xr & 3;
+            let n = (xr >> 2) - (xl >> 2) - 1;
+            if n < 0 {
+                let v = ((fe - fb) << 4) as u8;
+                add_catch(&mut alpha, row_off + ((xl >> 2) - col0) as usize, v);
+            } else {
+                let mut first = xl >> 2;
+                let mut count = n;
+                if fb != 0 {
+                    let v = ((4 - fb) << 4) as u8;
+                    add_catch(&mut alpha, row_off + ((xl >> 2) - col0) as usize, v);
+                    first += 1;
+                } else {
+                    count += 1;
+                }
+                for k in 0..count {
+                    add_catch(
+                        &mut alpha,
+                        row_off + ((first + k) - col0) as usize,
+                        max_value,
+                    );
+                }
+                if fe != 0 {
+                    let idx = row_off + ((xr >> 2) - col0) as usize;
+                    alpha[idx] = alpha[idx].saturating_add((fe << 4) as u8);
+                }
+            }
+        }
+    }
+    for row in row0..row1 {
+        let mut x = col0;
+        while x < col1 {
+            let a = alpha[((row - row0) as usize) * cols + ((x - col0) as usize)];
+            if a == 0 {
+                x += 1;
+                continue;
+            }
+            if a < 255 {
+                sink.pixel(x, row, f64::from(a) / 255.0);
+                x += 1;
+                continue;
+            }
+            let run_start = x;
+            while x < col1 && alpha[((row - row0) as usize) * cols + ((x - col0) as usize)] >= 255 {
+                x += 1;
+            }
+            sink.span(run_start, x, row);
+        }
+    }
+}
+
 /// Fill flattened polygons into a risco batch.
 ///
-/// Coverage is the exact area of polygon intersect pixel square,
-/// computed row by row. With `aa` false a pixel is filled when
-/// its centre lies inside.
+/// With `aa`, coverage follows the tiny-skia scan converter. The
+/// image is supersampled 4 by 4. Coordinates are truncated to
+/// 1/256 pixel. Each edge is walked per subrow with its x rounded
+/// to the nearest subpixel, and per-subrow alphas accumulate as in
+/// tiny-skia AlphaRuns (64 per full subrow, 63 in the last subrow).
+/// With `aa` false a pixel is filled when its centre lies inside.
 pub fn fill_polygons(
     batch: &mut risco::Batch,
     polys: &[Subpath],
@@ -318,6 +487,10 @@ fn sweep<S: FillSink>(
     let row0 = miny.floor().max(0.0) as i32;
     let row1 = maxy.ceil().min(f64::from(height)) as i32;
     if col1 <= col0 || row1 <= row0 {
+        return;
+    }
+    if aa {
+        fill_supersampled(sink, polys, rule, col0, col1, row0, row1);
         return;
     }
     let cols = (col1 - col0) as usize;
@@ -552,8 +725,10 @@ mod tests {
                 sum += f64::from(t.pixel(x, y).unwrap()[0]) / 255.0;
             }
         }
-        // Right triangle legs 8, area 32.
-        assert!((sum - 32.0).abs() < 0.6, "coverage sum {sum}");
+        // Right triangle legs 8, area 32. The 4x4 supersampling
+        // rounds the hypotenuse to subpixel centers, which biases
+        // this triangle by about one pixel of area.
+        assert!((sum - 32.0).abs() < 1.5, "coverage sum {sum}");
     }
 
     #[test]
