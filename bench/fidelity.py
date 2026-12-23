@@ -387,7 +387,7 @@ CATEGORIES = [
 
 
 def category_of_test(name):
-    low = name.lower()
+    low = name.rsplit("::", 1)[-1].lower()
     if low.startswith("paint"):
         return "paint-servers" if "paint_servers" in low or "paint-servers" in low else "painting"
     for prefix, label in [
