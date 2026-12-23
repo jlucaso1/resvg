@@ -592,6 +592,7 @@ dependencies = [
  "pico-args",
  "png",
  "rgb",
+ "risco",
  "svgtypes",
  "tiny-skia",
  "usvg",
@@ -614,6 +615,11 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "risco"
+version = "0.1.0"
+source = "git+https://github.com/jlucaso1/risco#094f58aea8f4effb6571d1b26ad133e66ce39944"
 
 [[package]]
 name = "roxmltree"

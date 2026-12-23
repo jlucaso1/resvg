@@ -63,7 +63,10 @@ jobs:
       working-directory: crates/usvg
       run: cargo check --no-default-features
 
-  msrv:
+  # This fork needs nightly for the risco soft renderer
+  # (portable SIMD), so the upstream MSRV job is replaced by a
+  # pinned-nightly build. The pin matches rust-toolchain.toml.
+  nightly:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -74,7 +77,7 @@ jobs:
       - name: Install toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: 1.89.0
+          toolchain: nightly-2026-11-13
 
       - name: Build
         run: cargo build
