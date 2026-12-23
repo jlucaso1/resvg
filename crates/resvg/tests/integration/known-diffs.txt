@@ -7,7 +7,6 @@ tests/filters/feTurbulence/complex-transform
 tests/filters/filter/with-multiple-transforms-1
 tests/masking/clipPath/clip-path-with-transform-on-text
 tests/masking/mask/with-clip-path
-tests/paint-servers/linearGradient/color-interpolation=linearRGB-with-stop-opacity
 tests/paint-servers/pattern/fractional-tile-size
 tests/paint-servers/pattern/invalid-patternUnits-and-patternContentUnits
 tests/paint-servers/pattern/text-child
