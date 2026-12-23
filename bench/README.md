@@ -58,6 +58,7 @@ python3 bench/bench.py \
 ```
 
 Defaults are 5 timed reps and 1 warmup rep per file.
+The final runs below used 7 timed reps and 2 warmup reps per file.
 Rep order alternates between the two binaries to reduce order bias.
 Pass `--max-load1 <cpus>` to refuse a contended run.
 The script checks the 1 minute load average after taking the lock and before measuring.
@@ -168,6 +169,70 @@ Use `--max-load1 2` with the defaults of 5 reps and 1 warmup.
 Use more reps when the machine stays busy.
 Report the load average and concurrent builds with every run.
 
+### Final runs
+
+The final runs used the same corpus and method on 2026-12-23.
+Upstream is commit `d08bae066591076d8a77abf5b834ad19b91ea9c2`, also the upstream main head on that date.
+It was built with rustc 1.100.1 from the 1.100.1 toolchain.
+The fork binary is commit `de4a9a1071e8c365eaa05d99d3ac55bd049bac3f`.
+It was built with rustc 1.102.0-nightly from the pinned nightly-2026-11-13 toolchain in `rust-toolchain.toml`.
+Both binaries used `cargo build --release -p resvg --bin resvg` on this machine.
+Upstream binary size is 5,261,768 bytes, stripped size 3,937,992 bytes, sha256 `5dc406a3e048db401b818c09cf1f40e14ca089dd89359f438945d6b0410535e2`.
+Fork binary size is 5,571,872 bytes, stripped size 4,200,104 bytes, sha256 `7fd96186c968b712762f281f86616498b1ac309b123f4458370f31217fb7ef2e`.
+The stripped fork binary is 262,112 bytes larger, a 6.7 percent increase.
+No `t3-lock` binary was on PATH or in `~/.local/bin` when these runs were measured.
+`bench.py` took its flock on `/tmp/opencode/bench.lock` and each accepted run passed the `--max-load1 2` check after taking the lock and before measuring.
+The concurrent build process list recorded at the start of each run is empty.
+The load value stored in `results.json` is sampled when the results file is written, after measuring.
+
+The calibration run in `results/2026-12-23-final-aa/` used the upstream binary in both slots.
+Median wall time ratios between slots ranged from 0.8983 to 1.0631 across the six files.
+Read that range as the noise band for the A/B run below.
+A fork to upstream ratio inside 0.90 to 1.06 is not proof on this machine.
+
+The main A/B run is in `results/2026-12-23-final-ab-3/`.
+It used 7 timed reps and 2 warmup reps per file.
+
+| file | upstream median ms | fork median ms | fork/upstream | upstream RSS KiB | fork RSS KiB |
+|---|---|---|---|---|---|
+| gradient-filter.svg | 271.9 | 376.5 | 1.3846 | 16,292 | 16,956 |
+| icon-medium.svg | 10.2 | 10.3 | 1.0053 | 11,480 | 11,480 |
+| icon-small.svg | 3.9 | 3.9 | 1.0034 | 11,488 | 11,484 |
+| large-illustration.svg | 385.8 | 558.9 | 1.4488 | 30,368 | 31,408 |
+| strokes.svg | 262.7 | 205.3 | 0.7816 | 14,548 | 15,436 |
+| text-heavy.svg | 38.4 | 45.6 | 1.1878 | 19,364 | 19,532 |
+
+The corpus total of the per-file medians is 972.9 ms upstream and 1,200.5 ms for the fork, a ratio of 1.2340.
+The highest median RSS over the corpus is 30,368 KiB upstream and 31,408 KiB for the fork, both on `large-illustration.svg`.
+Outside the calibration band, the fork is slower on gradient-filter, large-illustration and text-heavy, and faster on strokes.
+The icon files sit inside the band in every run.
+
+Two repeat A/B runs sit in `results/2026-12-23-final-ab/` and `results/2026-12-23-final-ab-2/`.
+Absolute times rose under contention from other work on the machine, while the guard still passed at the start of each run.
+Per-file ratios in those runs were 1.5318 and 1.6349 on gradient-filter, 1.6212 and 1.4015 on large-illustration, 0.7702 and 0.8732 on strokes, 1.1735 and 1.0147 on text-heavy, and 0.9548 to 1.0018 on the icon files.
+The direction agrees with the main run on every file except text-heavy in the second repeat, where the ratio sits inside the calibration band.
+Corpus total ratios in the repeat runs are 1.3875 and 1.3079.
+Peak median RSS in the repeat runs is 30,360 KiB and 30,376 KiB upstream, against 31,364 KiB and 31,408 KiB for the fork.
+
+The commands behind the final runs were these:
+
+```sh
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/upstream-resvg \
+  --upstream-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --fork-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --reps 7 --warmup 2 --max-load1 2 \
+  --corpus bench/corpus-generated --out bench/results/2026-12-23-final-aa
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/fork-resvg \
+  --upstream-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --fork-commit de4a9a1071e8c365eaa05d99d3ac55bd049bac3f \
+  --reps 7 --warmup 2 --max-load1 2 \
+  --corpus bench/corpus-generated --out bench/results/2026-12-23-final-ab-3
+```
+
+The repeat runs used the same command with different output folders.
+
 ### Fidelity calibration
 
 The cargo integration suite ran in the fork tree.
@@ -219,10 +284,10 @@ The harness demultiplies alpha before comparison.
 The CLI PNG path rounds differently.
 Channel diffs of 1 pass under the upstream rule.
 
-### A/B readiness
+### A/B runs
 
-The harness is ready for the first risco backend commit.
-Build upstream and fork binaries with `cargo build --release`.
+The final A/B runs above used this harness at the commits named there.
+To rerun the comparison, build upstream and fork binaries with `cargo build --release`.
 Generate the corpus.
 Run `bench.py` with both binary paths and both commit ids.
 Add `--max-load1 2`.
