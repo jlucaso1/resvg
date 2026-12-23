@@ -359,7 +359,12 @@ pub fn flatten_path_tiny(path: &usvg::geom::path::Path, ts: Affine) -> Vec<Subpa
     // path transform did, so device points quantize to the
     // same 1/256 units.
     let (sx, ky, kx, sy, tx, ty) = (
-        ts.a as f32, ts.b as f32, ts.c as f32, ts.d as f32, ts.e as f32, ts.f as f32,
+        ts.a as f32,
+        ts.b as f32,
+        ts.c as f32,
+        ts.d as f32,
+        ts.e as f32,
+        ts.f as f32,
     );
     let map = |p: usvg::Point| {
         (
