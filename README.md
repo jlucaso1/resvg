@@ -24,13 +24,18 @@ Raw measurement files live in `bench/results/`.
 - usvg parsing and tree conversion are unchanged.
 - Text shaping in usvg is unchanged. Glyph outlines go to risco for drawing,
   so shaping results do not change.
-- The public API keeps its shape. `render` and `render_node` still take a
-  tiny-skia pixmap and transform. A new `render_rgba` entry point writes
-  premultiplied RGBA8 bytes directly.
-- tiny-skia stays only at the edges. It provides the pixmap and transform
-  types in the public API, PNG decoding for raster images, PNG encoding in
-  the CLI, and the geometry types inside usvg. It no longer rasterizes,
-  strokes, blends or composites SVG content.
+- The public API changed shape. `render` and `render_node` take a
+  `usvg::Transform` and the fork-owned `PixmapMut` defined in the `resvg`
+  crate. A `render_rgba` entry point writes premultiplied RGBA8 bytes
+  directly.
+- tiny-skia is gone from the dependency graph. The `usvg` crate defines its
+  own geometry types (`Point`, `Rect`, `NonZeroRect`, `Size`, `IntSize`,
+  `IntRect` and `Transform`) and its own path types under
+  `usvg::geom::path` (`Path`, `PathBuilder`, `PathSegment`, `Stroke` and
+  related types). The `resvg` crate defines its own `Pixmap`, `PixmapMut`
+  and `PixmapRef` types and does PNG decoding and encoding through the
+  `png` crate. Code that named `tiny_skia` types must switch to these
+  types. This is a breaking API change.
 - Building needs the pinned nightly toolchain in `rust-toolchain.toml`,
   because the risco `soft` feature uses portable SIMD. The upstream stable
   MSRV job was replaced by a pinned nightly build in CI.
@@ -315,7 +320,7 @@ Meaning you can easily write your own renderer on top of `usvg` using any 2D lib
 
 Comparing performance between different SVG rendering libraries is like comparing apples and oranges.
 Everyone has a very different set of supported features, languages, build flags, etc...
-Anyhow, as `resvg` is written in Rust and uses [tiny-skia] for rendering - it's pretty fast.
+Anyhow, as `resvg` is written in Rust and uses [risco](https://github.com/jlucaso1/risco) for rendering in this fork, it is fairly fast.
 There should also still be quite a lot of room for improvement.
 
 ### Reproducibility
@@ -380,5 +385,4 @@ The [Rust code of conduct] applies.
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be licensed as above, without any additional terms or conditions.
 
 [usvg]: https://github.com/linebender/resvg/tree/main/crates/usvg
-[tiny-skia]: https://github.com/linebender/tiny-skia
 [Rust code of conduct]: https://rust-lang.org/policies/code-of-conduct/
