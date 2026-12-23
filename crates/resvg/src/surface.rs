@@ -507,8 +507,28 @@ pub fn composite_transformed(
             if sp32[3] * cov32 <= 0.0 {
                 continue;
             }
-            let sp: [f64; 4] = std::array::from_fn(|i| f64::from(sp32[i] * cov32) * 255.0);
             let di = y as usize * dstride + x as usize * 4;
+            if mode == usvg::BlendMode::Normal {
+                // Source-over in premultiplied f32 like the old
+                // backend pattern pipeline: opacity scale, then
+                // coverage scale, then mad(dst, 1 - sa, src) with
+                // a ties-to-even store. Going through 255-scaled
+                // f64 and an FMA moves exact ties off the tie point.
+                const FACTOR: f32 = 1.0 / 255.0;
+                let opacity32 = opacity as f32;
+                let s: [f32; 4] = std::array::from_fn(|i| (sp32[i] * opacity32) * cov32);
+                if s[3] <= 0.0 {
+                    continue;
+                }
+                let inv_sa = 1.0 - s[3];
+                for c in 0..4 {
+                    let d = f32::from(data[di + c]) * FACTOR;
+                    let out = crate::paint::mad32(d, inv_sa, s[c]);
+                    data[di + c] = (out.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+                }
+                continue;
+            }
+            let sp: [f64; 4] = std::array::from_fn(|i| f64::from(sp32[i] * cov32) * 255.0);
             let dpx = [data[di], data[di + 1], data[di + 2], data[di + 3]];
             let out = blend_pixel(dpx, sp, opacity, mode);
             data[di..di + 4].copy_from_slice(&out);
