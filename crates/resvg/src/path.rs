@@ -410,33 +410,12 @@ fn render_pattern_tile(
 
     let tile = Tile::from_premultiplied(&layer.data, img_w, img_h);
 
-    // Device to tile pixels: inv(node) then inv(pattern transform)
-    // then subtract the pattern rect origin, then scale to tile
-    // pixels.
-    let node_inv = Affine::from_transform(transform).inverse()?;
-    let patt_inv = Affine::from_transform(pattern.transform()).inverse()?;
-    let shift = Affine {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-        e: -f64::from(rect.x()),
-        f: -f64::from(rect.y()),
-    };
-    let scale = Affine {
-        a: tile_sx,
-        b: 0.0,
-        c: 0.0,
-        d: tile_sy,
-        e: 0.0,
-        f: 0.0,
-    };
-    let inv = scale.concat(shift).concat(patt_inv).concat(node_inv);
-    // The old backend downgraded bicubic to nearest when the
-    // inverted combined shader transform was exactly identity or
-    // translation-only in f32. Replicate that check on the same
-    // f32 composition, because its rounding decides the quality
-    // for transformed clones whose f64 inverse lands on identity.
+    // Device to tile pixels through the f32 shader transform
+    // composition of the old backend: the pattern transform,
+    // the rect translation and the tile scale, post-concatenated
+    // with the node transform, then inverted in f32. The old
+    // backend also downgraded bicubic to nearest when that
+    // inverse was exactly identity or translation-only.
     let sx32 = img_w as f32 / rect.width();
     let sy32 = img_h as f32 / rect.height();
     let mut ts = usvg::Transform::identity();
@@ -444,8 +423,8 @@ fn render_pattern_tile(
     ts = ts.pre_translate(rect.x(), rect.y());
     ts = ts.pre_scale(1.0 / sx32, 1.0 / sy32);
     let combined = ts.post_concat(transform);
-    let nearest = combined
-        .invert()
-        .map_or(false, |i| i.is_identity() || i.is_translate());
+    let inv_ts = combined.invert()?;
+    let nearest = inv_ts.is_identity() || inv_ts.is_translate();
+    let inv = Affine::from_transform(inv_ts);
     Some((tile, inv, nearest))
 }

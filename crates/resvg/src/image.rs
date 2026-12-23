@@ -179,7 +179,7 @@ mod raster_images {
         };
 
         let ts = Affine::from_transform(transform);
-        let inv = ts.inverse()?;
+        let inv = Affine::from_transform(transform.invert()?);
         let (w, h) = (f64::from(tile.width), f64::from(tile.height));
         let rect = Subpath {
             points: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],

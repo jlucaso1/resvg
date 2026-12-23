@@ -13,6 +13,31 @@ pub struct Tile {
     pub height: u32,
 }
 
+fn mad32(f: f32, m: f32, a: f32) -> f32 {
+    f * m + a
+}
+
+fn fract32(v: f32) -> f32 {
+    v - v.floor()
+}
+
+fn ulp_sub(v: f32) -> f32 {
+    f32::from_bits(v.to_bits() - 1)
+}
+
+/// Exclusive repeat of a coordinate into [0, limit), in f32
+/// arithmetic as in the old backend sampler. The f32 rounding
+/// of `v * inv_limit` near multiples of the limit decides which
+/// texel a sample point just below a tile boundary lands on,
+/// so this must not be replaced by integer wrapping.
+fn tile_coord(v: f32, limit: f32, inv_limit: f32, wrap: bool) -> f32 {
+    if wrap {
+        v - (v * inv_limit).floor() * limit
+    } else {
+        v
+    }
+}
+
 impl Tile {
     pub fn from_premultiplied(data: &[u8], width: u32, height: u32) -> Self {
         Self {
@@ -22,86 +47,119 @@ impl Tile {
         }
     }
 
-    fn texel(&self, x: i64, y: i64, wrap: bool) -> [f64; 4] {
-        let (w, h) = (i64::from(self.width), i64::from(self.height));
-        let (x, y) = if wrap {
-            (x.rem_euclid(w), y.rem_euclid(h))
-        } else {
-            (x.clamp(0, w - 1), y.clamp(0, h - 1))
-        };
-        let i = ((y * w + x) * 4) as usize;
+    /// Texel at already tiled coordinates: clamp to
+    /// [0, limit - 1ulp], truncate, load scaled by 1/255.
+    fn texel_at(&self, x: f32, y: f32) -> [f32; 4] {
+        const FACTOR: f32 = 1.0 / 255.0;
+        let cx = x.max(0.0).min(ulp_sub(self.width as f32));
+        let cy = y.max(0.0).min(ulp_sub(self.height as f32));
+        let ix = (cx as i32).clamp(0, self.width as i32 - 1) as usize;
+        let iy = (cy as i32).clamp(0, self.height as i32 - 1) as usize;
+        let i = (iy * self.width as usize + ix) * 4;
         [
-            f64::from(self.data[i]),
-            f64::from(self.data[i + 1]),
-            f64::from(self.data[i + 2]),
-            f64::from(self.data[i + 3]),
+            f32::from(self.data[i]) * FACTOR,
+            f32::from(self.data[i + 1]) * FACTOR,
+            f32::from(self.data[i + 2]) * FACTOR,
+            f32::from(self.data[i + 3]) * FACTOR,
         ]
     }
 
-    fn sample_nearest(&self, x: f64, y: f64, wrap: bool) -> [f64; 4] {
-        self.texel(x.floor() as i64, y.floor() as i64, wrap)
+    fn gather_texel(&self, x: f32, y: f32, wrap: bool) -> [f32; 4] {
+        let tx = tile_coord(x, self.width as f32, 1.0 / self.width as f32, wrap);
+        let ty = tile_coord(y, self.height as f32, 1.0 / self.height as f32, wrap);
+        self.texel_at(tx, ty)
     }
 
-    fn sample_bilinear(&self, x: f64, y: f64, wrap: bool) -> [f64; 4] {
-        // Texel centres sit at i + 0.5. Mixing happens in
-        // premultiplied space, as in the old backend sampler.
-        let u = x - 0.5;
-        let v = y - 0.5;
-        let x0 = u.floor();
-        let y0 = v.floor();
-        let fx = u - x0;
-        let fy = v - y0;
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let mix =
-            |a: [f64; 4], b: [f64; 4], t: f64| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-        let top = mix(self.texel(x0, y0, wrap), self.texel(x0 + 1, y0, wrap), fx);
-        let bot = mix(
-            self.texel(x0, y0 + 1, wrap),
-            self.texel(x0 + 1, y0 + 1, wrap),
-            fx,
-        );
-        mix(top, bot, fy)
+    fn sample_nearest(&self, x: f32, y: f32, wrap: bool) -> [f32; 4] {
+        let tx = tile_coord(x, self.width as f32, 1.0 / self.width as f32, wrap);
+        let ty = tile_coord(y, self.height as f32, 1.0 / self.height as f32, wrap);
+        self.texel_at(tx, ty)
     }
 
-    fn sample_bicubic(&self, x: f64, y: f64, wrap: bool) -> [f64; 4] {
-        // The cubic filter the old backend used for its bicubic
-        // quality: weights over texels -1, 0, +1, +2 around the
-        // sample, evaluated in premultiplied space. The near
-        // weights are (1 + 9t + 27t^2 - 21t^3) / 18 and the far
-        // weights are (7t^3 - 6t^2) / 18, with t the fraction
-        // across the centre texel pair.
-        let near = |t: f64| (1.0 + 9.0 * t + 27.0 * t * t - 21.0 * t * t * t) / 18.0;
-        let far = |t: f64| (7.0 * t * t * t - 6.0 * t * t) / 18.0;
-        let u = x - 0.5;
-        let v = y - 0.5;
-        let x0 = u.floor() as i64;
-        let y0 = v.floor() as i64;
-        let fx = u - x0 as f64;
-        let fy = v - y0 as f64;
-        let wx = [far(1.0 - fx), near(1.0 - fx), near(fx), far(fx)];
-        let wy = [far(1.0 - fy), near(1.0 - fy), near(fy), far(fy)];
-        let mut acc = [0.0f64; 4];
-        for j in 0..4i64 {
-            for i in 0..4i64 {
-                let wgt = wx[i as usize] * wy[j as usize];
-                let t = self.texel(x0 - 1 + i, y0 - 1 + j, wrap);
+    fn sample_bilinear(&self, x: f32, y: f32, wrap: bool) -> [f32; 4] {
+        // Texel centres sit at i + 0.5. The four sample points
+        // are at (x +- 0.5, y +- 0.5), each tiled and gathered
+        // separately, with weights from the fraction across
+        // the centre texel pair, in premultiplied f32.
+        let fx = fract32(x + 0.5);
+        let fy = fract32(y + 0.5);
+        let wx = [1.0 - fx, fx];
+        let wy = [1.0 - fy, fy];
+        let mut acc = [0.0f32; 4];
+        let mut sy = y + -0.5;
+        for j in 0..2 {
+            let mut sx = x + -0.5;
+            for i in 0..2 {
+                let t = self.gather_texel(sx, sy, wrap);
+                let w = wx[i] * wy[j];
                 for c in 0..4 {
-                    acc[c] += wgt * t[c];
+                    acc[c] = mad32(w, t[c], acc[c]);
                 }
+                sx += 1.0;
             }
+            sy += 1.0;
+        }
+        acc
+    }
+
+    fn sample_bicubic(&self, x: f32, y: f32, wrap: bool) -> [f32; 4] {
+        // The cubic filter the old backend used for its bicubic
+        // quality: sample points at offsets -1.5, -0.5, +0.5,
+        // +1.5 from the sample centre, each tiled and gathered
+        // separately. The near weights are
+        // (1 + 9t + 27t^2 - 21t^3) / 18 and the far weights are
+        // (7t^3 - 6t^2) / 18, with t the fraction across the
+        // centre texel pair, evaluated in premultiplied f32.
+        fn near(t: f32) -> f32 {
+            mad32(
+                t,
+                mad32(t, mad32(-21.0 / 18.0, t, 27.0 / 18.0), 9.0 / 18.0),
+                1.0 / 18.0,
+            )
+        }
+        fn far(t: f32) -> f32 {
+            (t * t) * mad32(7.0 / 18.0, t, -6.0 / 18.0)
+        }
+        let one = 1.0f32;
+        let fx = fract32(x + 0.5);
+        let fy = fract32(y + 0.5);
+        let wx = [far(one - fx), near(one - fx), near(fx), far(fx)];
+        let wy = [far(one - fy), near(one - fy), near(fy), far(fy)];
+        let mut acc = [0.0f32; 4];
+        let mut sy = y + -1.5;
+        for j in 0..4 {
+            let mut sx = x + -1.5;
+            for i in 0..4 {
+                let t = self.gather_texel(sx, sy, wrap);
+                let w = wx[i] * wy[j];
+                for c in 0..4 {
+                    acc[c] = mad32(w, t[c], acc[c]);
+                }
+                sx += 1.0;
+            }
+            sy += 1.0;
         }
         // Clamp0 then ClampA, as the old backend pipeline applies
-        // after bicubic sampling. Bicubic overshoot can push the
-        // alpha past 255, and the old pipeline clamped it there.
+        // after bicubic sampling.
         for c in 0..4 {
             acc[c] = acc[c].max(0.0);
         }
-        for c in 0..3 {
-            acc[c] = acc[c].min(acc[3]);
+        for c in 0..4 {
+            acc[c] = acc[c].min(1.0);
         }
-        acc[3] = acc[3].min(255.0);
         acc
     }
+}
+
+/// Apply a stored inverse shader transform to a device point
+/// the way the old backend pipeline transform stage did, in
+/// f32 with multiply-add order x*sx + (y*kx + tx).
+fn apply_shader_inv(inv: &Affine, x: f64, y: f64) -> (f32, f32) {
+    let (xf, yf) = (x as f32, y as f32);
+    (
+        mad32(xf, inv.a as f32, mad32(yf, inv.c as f32, inv.e as f32)),
+        mad32(xf, inv.b as f32, mad32(yf, inv.d as f32, inv.f as f32)),
+    )
 }
 
 fn unpremultiply(p: [f64; 4]) -> [u8; 4] {
@@ -528,20 +586,20 @@ impl Paint {
                 opacity,
                 sampling,
             } => {
-                let (u, v) = inv.apply(x, y);
+                let (u, v) = apply_shader_inv(inv, x, y);
                 let mut c = sample_tile(tile, u, v, true, *sampling);
                 for channel in &mut c {
-                    *channel *= opacity;
+                    *channel *= *opacity as f32;
                 }
-                unpremultiply(c)
+                unpremultiply(to_premult255(c))
             }
             Paint::Image {
                 tile,
                 inv,
                 sampling,
             } => {
-                let (u, v) = inv.apply(x, y);
-                unpremultiply(sample_tile(tile, u, v, false, *sampling))
+                let (u, v) = apply_shader_inv(inv, x, y);
+                unpremultiply(to_premult255(sample_tile(tile, u, v, false, *sampling)))
             }
         }
     }
@@ -686,23 +744,26 @@ impl Paint {
                 opacity,
                 sampling,
             } => {
-                let (u, v) = inv.apply(x, y);
-                let c = sample_tile(tile, u, v, true, *sampling);
-                std::array::from_fn(|i| c[i] * opacity)
+                let (u, v) = apply_shader_inv(inv, x, y);
+                let mut c = sample_tile(tile, u, v, true, *sampling);
+                for channel in &mut c {
+                    *channel *= *opacity as f32;
+                }
+                to_premult255(c)
             }
             Paint::Image {
                 tile,
                 inv,
                 sampling,
             } => {
-                let (u, v) = inv.apply(x, y);
-                sample_tile(tile, u, v, false, *sampling)
+                let (u, v) = apply_shader_inv(inv, x, y);
+                to_premult255(sample_tile(tile, u, v, false, *sampling))
             }
         }
     }
 }
 
-fn sample_tile(tile: &Tile, x: f64, y: f64, wrap: bool, sampling: Sampling) -> [f64; 4] {
+fn sample_tile(tile: &Tile, x: f32, y: f32, wrap: bool, sampling: Sampling) -> [f32; 4] {
     if tile.width == 0 || tile.height == 0 || !x.is_finite() || !y.is_finite() {
         return [0.0; 4];
     }
@@ -711,6 +772,10 @@ fn sample_tile(tile: &Tile, x: f64, y: f64, wrap: bool, sampling: Sampling) -> [
         Sampling::Bilinear => tile.sample_bilinear(x, y, wrap),
         Sampling::Bicubic => tile.sample_bicubic(x, y, wrap),
     }
+}
+
+fn to_premult255(c: [f32; 4]) -> [f64; 4] {
+    std::array::from_fn(|i| f64::from(c[i]) * 255.0)
 }
 
 /// True when the linear part of `inv` is the identity, meaning
