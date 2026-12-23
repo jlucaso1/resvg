@@ -6,20 +6,6 @@ extra/transformed-rect
 extra/translate-outside-viewbox
 tests/filters/enable-background/with-mask
 tests/filters/enable-background/with-transform
-tests/filters/feColorMatrix/invalid-type
-tests/filters/feColorMatrix/type=hueRotate
-tests/filters/feColorMatrix/type=hueRotate-without-an-angle
-tests/filters/feColorMatrix/type=matrix
-tests/filters/feColorMatrix/type=matrix-with-empty-values
-tests/filters/feColorMatrix/type=matrix-with-non-normalized-values
-tests/filters/feColorMatrix/type=matrix-with-not-enough-values
-tests/filters/feColorMatrix/type=matrix-with-too-many-values
-tests/filters/feColorMatrix/type=matrix-without-values
-tests/filters/feColorMatrix/type=saturate
-tests/filters/feColorMatrix/type=saturate-with-negative-coefficient
-tests/filters/feColorMatrix/type=saturate-without-a-coefficient
-tests/filters/feColorMatrix/without-a-type
-tests/filters/feColorMatrix/without-attributes
 tests/filters/feDiffuseLighting/complex-transform
 tests/filters/feDropShadow/hsla-color
 tests/filters/feDropShadow/only-stdDeviation
@@ -77,10 +63,7 @@ tests/masking/clipPath/clip-path-with-transform-on-text
 tests/masking/clipPath/clipPathUnits=objectBoundingBox
 tests/masking/mask/color-interpolation=linearRGB
 tests/masking/mask/mask-on-child
-tests/masking/mask/mask-on-self-with-mask-type=alpha
 tests/masking/mask/mask-on-self-with-mixed-mask-type
-tests/masking/mask/mask-type-in-style
-tests/masking/mask/mask-type=alpha
 tests/masking/mask/mask-type=invalid
 tests/masking/mask/mask-type=luminance
 tests/masking/mask/maskUnits=objectBoundingBox-with-percent
@@ -95,7 +78,6 @@ tests/masking/mask/recursive
 tests/masking/mask/recursive-on-child
 tests/masking/mask/recursive-on-self
 tests/masking/mask/self-recursive
-tests/masking/mask/shared-with-objectBoundingBox-gradient
 tests/masking/mask/simple-case
 tests/masking/mask/transform-has-no-effect
 tests/masking/mask/transform-on-shape
@@ -145,7 +127,6 @@ tests/paint-servers/radialGradient/gradientTransform-and-transform
 tests/paint-servers/radialGradient/hsla-color
 tests/paint-servers/stop-opacity/50percent
 tests/paint-servers/stop-opacity/simple-case
-tests/paint-servers/stop/equal-stop-color
 tests/paint-servers/stop/hsla-color
 tests/painting/context/in-marker
 tests/painting/context/in-nested-marker
@@ -153,10 +134,8 @@ tests/painting/context/in-nested-use
 tests/painting/context/in-nested-use-and-marker
 tests/painting/context/in-use
 tests/painting/context/with-gradient-and-gradient-transform
-tests/painting/context/with-gradient-in-nested-use
 tests/painting/context/with-gradient-in-use
 tests/painting/context/with-gradient-on-marker
-tests/painting/context/with-gradient-on-text-decoration-in-use
 tests/painting/context/with-pattern-and-transform-in-use
 tests/painting/context/with-pattern-in-use
 tests/painting/context/with-pattern-objectBoundingBox-in-use
@@ -165,7 +144,6 @@ tests/painting/context/with-text
 tests/painting/context/with-viewbox
 tests/painting/display/bBox-impact
 tests/painting/fill-opacity/on-text
-tests/painting/fill-opacity/with-linearGradient
 tests/painting/fill/linear-gradient-on-text
 tests/painting/fill/pattern-on-text
 tests/painting/fill/radial-gradient-on-text
@@ -265,7 +243,6 @@ tests/painting/stroke-linejoin/miter
 tests/painting/stroke-linejoin/miter-clip
 tests/painting/stroke-linejoin/round
 tests/painting/stroke-opacity/on-text
-tests/painting/stroke-opacity/with-linearGradient
 tests/painting/stroke/control-points-clamping-1
 tests/painting/stroke/control-points-clamping-2
 tests/painting/stroke/line-as-curve-2
@@ -381,7 +358,6 @@ tests/text/baseline-shift/inheritance-5
 tests/text/baseline-shift/invalid-value
 tests/text/baseline-shift/nested-with-baseline-1
 tests/text/baseline-shift/nested-with-baseline-2
-tests/text/baseline-shift/object-bounding-box
 tests/text/color-font/cbdt
 tests/text/color-font/colrv1
 tests/text/color-font/compound-emojis

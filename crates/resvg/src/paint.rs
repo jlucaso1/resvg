@@ -344,31 +344,22 @@ impl Paint {
     pub fn chunk(&self) -> usize {
         match self {
             Paint::Solid(_) => usize::MAX,
-            Paint::Linear { linear_rgb, .. } => {
-                // sRGB linear gradients are affine, so vertex
-                // interpolation over a long quad is exact apart
-                // from byte rounding. LinearRGB gradients are
-                // curved in device space and need per-pixel
-                // samples, like radial gradients.
-                if *linear_rgb { 1 } else { 8 }
-            }
+            Paint::Linear { .. } => 1,
             Paint::Radial { .. } => 1,
             Paint::Pattern { .. } | Paint::Image { .. } => 1,
         }
     }
 
     pub fn center_flat(&self) -> bool {
-        // Nonlinear paints are sampled at the pixel centre for
-        // one-pixel quads, matching per-pixel shader evaluation.
+        // Gradient and sampled paints are sampled at the pixel
+        // centre for one-pixel quads, matching per-pixel shader
+        // evaluation.
         matches!(
             self,
-            Paint::Pattern { .. } | Paint::Image { .. } | Paint::Radial { .. }
-        ) || matches!(
-            self,
-            Paint::Linear {
-                linear_rgb: true,
-                ..
-            }
+            Paint::Pattern { .. }
+                | Paint::Image { .. }
+                | Paint::Radial { .. }
+                | Paint::Linear { .. }
         )
     }
 
