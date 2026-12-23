@@ -1,0 +1,44 @@
+[
+  {
+    "file": "icon-small.svg",
+    "category": "small icons",
+    "bytes": 357,
+    "sha256": "cfc659814fc5c3cb4a67d73d05f49d9f4ebc92af6384a2e35849cd1872bb0542"
+  },
+  {
+    "file": "icon-medium.svg",
+    "category": "small icons",
+    "bytes": 17332,
+    "sha256": "6549d787d96129f1b6e75ae8c9f3543fc448f3e7ed43510305bf1e8007604abc"
+  },
+  {
+    "file": "large-illustration.svg",
+    "category": "large illustration",
+    "bytes": 74421,
+    "sha256": "0f26de46881d0f81a15ee098acd8928f75d02d775cbdfcfc553e3f2bf192b6a6"
+  },
+  {
+    "file": "gradient-filter.svg",
+    "category": "gradient/filter heavy",
+    "bytes": 12423,
+    "sha256": "fecb8d9af819e776ea17ffe7bc5e5910626d9d6122130ec13a144ca6e1acef1d"
+  },
+  {
+    "file": "text-heavy.svg",
+    "category": "text heavy",
+    "bytes": 3031,
+    "sha256": "9ee52b17cf34a2b5dcccda2836f253e9c8e7dd036d0efbae046fbe42cea7b2c6"
+  },
+  {
+    "file": "text-heavy-real.svg",
+    "category": "text heavy",
+    "bytes": 3053,
+    "sha256": "1cf2bb0567f89ae8e22bf23302245ecacad03981d133ea04d7bf7e4579634ba0"
+  },
+  {
+    "file": "strokes.svg",
+    "category": "strokes and dashes",
+    "bytes": 64309,
+    "sha256": "008211e7168902679fce262bbf63097b90e39672af3d8f71bc0b8dd22a2a9b39"
+  }
+]

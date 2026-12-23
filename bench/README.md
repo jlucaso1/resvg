@@ -675,3 +675,118 @@ upstream. The fusion change itself keeps the stripped fork size at
 4,200,104 bytes at `7ee2a304`, `41cc70e8` and `9a79c953`. No other size
 cut landed in this scope. The four sweep copies belong to the scan
 converter scope above.
+
+### Text front runs with real glyphs
+
+The corpus file `text-heavy.svg` renders no glyphs on this machine.
+Both binaries drop all 17 text elements with layout warnings. The
+render has zero ink pixels by the corner pixel rule in
+`bench/glyph_check.py`. The corpus now also carries
+`text-heavy-real.svg` with the same words, sizes and layout. It names
+Noto Sans, Noto Serif and Noto Mono from `crates/resvg/tests/fonts`.
+Both binaries receive `--skip-system-fonts` and `--use-fonts-dir` for
+that directory through `--cli-arg` in these runs. The real file
+renders with no layout warnings. It has 1,132 non-space text
+characters and 144,946 ink pixels. Fork and upstream PNG output is
+byte-identical on the file at sha256
+`f0e4e871b5363b46c13ad577f595c29476869a0bded3cc50cb58e7b885241bd9`.
+
+Usvg flattens text into one path per run, and both backends fill that
+path per run. Upstream tiny-skia 0.12 builds edges on every fill call
+and holds no glyph cache. The fork does the same per run. A glyph
+cache keyed on exact device outlines would mostly miss on fractional
+advances, and flattening itself costs only about 3.4M Ir of self time
+on this file, so no cache landed in this scope.
+
+Callgrind Ir totals come from single renders of
+`text-heavy-real.svg` with the bundled fonts. Ir does not depend on
+machine load. The fork commits in order are `08ba82e5` (no discarded
+Edge vec or intersection copy), `c1d0bf82` (active edges stay sorted
+across subrows) and `eb28641b` (counting sort on activation subrow).
+The counting sort commit was measured on its parent tree before the
+rebase onto `a9072dcb`. The stored binary at `eb28641b` and the final
+head at `03275f26` include sibling commits named in the main README.
+
+| binary | total Ir |
+|---|---|
+| upstream `d08bae06` | 460,755,443 |
+| fork `9a79c953` | 482,061,081 |
+| fork `08ba82e5` | 476,496,737 |
+| fork `c1d0bf82` | 468,675,991 |
+| fork counting sort tree | 464,740,627 |
+| fork `eb28641b` | 463,769,108 |
+| fork `03275f26` | 464,370,104 |
+
+PNG deflate, filtering and adler take 304,987,622 Ir in every binary.
+Fork `encode_png` takes 11,520,042 Ir against 24,960,007 Ir in
+upstream `take_demultiplied`. At `9a79c953` the largest fork costs on
+this file were `sweep` self time at 51,517,602 Ir and stable sort
+helpers at about 25M Ir across the per-subrow sorts. An instrumented
+build counted 7,029 per-subrow sorts on this file. The background
+rect accounts for 4,818 of them at 2 edges. Text lines account for the
+rest at 30 to over 100 edges per subrow. The maintained active set
+removes the per-subrow sorts. The counting sort removes the remaining
+per-fill activation sort on small top ranges. Per-fill allocation and
+`memmove` shifts in the active list remain the largest fork-only
+costs after these changes. At the final head the fork excess over
+upstream is 3,614,661 Ir. That sits inside the final A/A calibration
+band of 0.8983 to 1.0631 read as a wall time band, and the Ir totals
+themselves carry no load noise.
+
+Discarded candidates on this file follow. A stable insertion sort
+for active sets up to 32 edges counts 476,725,611 Ir against
+476,496,737 Ir at its parent, a rise of 228,874 Ir. Copy-shift
+insertion passes and bubble insertion for new edges count
+488,208,417 Ir against 468,675,991 Ir at the maintained active set
+commit, a rise of 19,532,426 Ir. Bounds-checked per-element copies
+lose to bulk `memmove` shifts at these active set sizes.
+
+Guard runs at the counting sort tree count 1,887,182,754 Ir on
+`large-illustration.svg` against 1,905,680,300 Ir for the fork at
+`9a79c953` in the same session, and 1,567,310,237 Ir on
+`gradient-filter.svg` against 1,572,168,885 Ir. PNG output matches
+the baseline fork binary on both files. Renders of all seven corpus
+files at `03275f26` match the `9a79c953` fork binary byte for byte
+with the bundled font arguments.
+
+The strict integration suite passes 1859 of 1859 tests at the final
+code head with `RESVG_STRICT_DIFFS=1 cargo test --release --test
+integration`. `known-diffs.txt` stays empty.
+
+The gated wall run sits in `results/2026-12-23-text-ab-1/`. It used
+upstream at `d08bae06` and the fork at
+`03275f26276dcf9edd17571f29ed52a1f976de42`, with 7 timed reps and 2
+warmup reps per file under `--max-load1 2`. Both binaries received
+the bundled font arguments recorded in the results file. Two earlier
+attempts were refused at load1 3.99 and 3.18. The accepted run
+passed the gate at load1 1.71 after taking the flock. Its results
+file records concurrent cargo and rustc processes at the start from
+other fronts on the same machine, and absolute times sit above the
+quietest recorded runs. Read the ratios with that caveat.
+
+| file | upstream median ms | fork median ms | fork/upstream | upstream RSS KiB | fork RSS KiB |
+|---|---|---|---|---|---|
+| gradient-filter.svg | 407.861 | 490.549 | 1.2027 | 16,292 | 16,420 |
+| icon-medium.svg | 21.591 | 18.781 | 0.8699 | 11,652 | 11,652 |
+| icon-small.svg | 10.881 | 11.496 | 1.0565 | 11,476 | 11,476 |
+| large-illustration.svg | 481.136 | 519.147 | 1.0790 | 30,296 | 26,072 |
+| strokes.svg | 332.389 | 201.481 | 0.6062 | 14,072 | 11,672 |
+| text-heavy-real.svg | 109.783 | 100.955 | 0.9196 | 23,848 | 16,336 |
+| text-heavy.svg | 46.314 | 47.010 | 1.0150 | 19,108 | 11,940 |
+
+On `text-heavy-real.svg` the ratio sits inside the final A/A
+calibration band of 0.8983 to 1.0631. The wall run proves neither a
+fork win nor a fork loss on the real-glyph file. The Ir table above
+carries the comparison that does not depend on load. The corpus
+total of the per-file medians is 1,410.0 ms upstream and 1,389.4 ms
+for the fork across all seven files. That total mixes the new real
+file with the zero-glyph generic file and with files owned by other
+fronts, so read the per-file rows instead. Gradient-filter stays
+outside the band for the fork in this run. Large-illustration sits
+just above the band. Strokes stays faster than upstream. The
+stripped fork binary is 4,134,568 bytes in this run against
+3,937,992 bytes upstream. The fork binary at `03275f26` includes the
+encode commit from the binary size front and the streaming alpha
+commits from the RSS front. Their size and RSS shares sit in those
+fronts. Peak median RSS over the corpus is 26,072 KiB for the fork
+on `large-illustration.svg` against 30,296 KiB upstream in this run.

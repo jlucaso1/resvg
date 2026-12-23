@@ -1,0 +1,22 @@
+{
+  "svg_text_characters": 1132,
+  "renders": [
+    {
+      "png": "/tmp/opencode/text-real-final2.png",
+      "width": 1600,
+      "height": 1200,
+      "ink_pixels": 144946
+    },
+    {
+      "png": "/tmp/opencode/text-real-up.png",
+      "width": 1600,
+      "height": 1200,
+      "ink_pixels": 144946
+    }
+  ],
+  "warnings": {
+    "text-heavy-real.svg": 0,
+    "text-heavy.svg": 17
+  },
+  "note": "Ink is pixels differing from the corner background pixel. Fork render is resvg-fork-final2 at 03275f26, upstream render is d08bae06. Both PNGs byte-identical."
+}

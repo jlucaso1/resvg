@@ -409,6 +409,76 @@ types. The fusion change itself adds no size cut beyond keeping the
 stripped size flat. Cutting the four sweep copies is scan converter
 work.
 
+### Text front runs with real glyphs
+
+The corpus file `text-heavy.svg` renders no glyphs on the measurement
+machine. Both binaries drop all 17 text elements with layout warnings
+and the output has zero ink pixels. The bench corpus now also carries
+`text-heavy-real.svg`. It keeps the same words, sizes and layout and
+names Noto Sans, Noto Serif and Noto Mono from the bundled test fonts
+in `crates/resvg/tests/fonts`. Bench runs pass
+`--skip-system-fonts` and `--use-fonts-dir` with that directory to
+both binaries. On the real file both binaries emit no layout warnings
+and render 144,946 ink pixels from 1,132 text characters. Fork and
+upstream PNGs are byte-identical on the file.
+
+Callgrind Ir on one render of the real file counts 460,755,443
+instructions for upstream at `d08bae06`. The fork at `9a79c953`
+counts 482,061,081. Three commits from this front cut the scan
+conversion work between those points. Commit `08ba82e5` stops building
+the f64 Edge vec that supersampled and center fills discarded, and
+passes the sorted intersections to the span loop without a copy. It
+counts 476,496,737 Ir. Commit `c1d0bf82` keeps the supersampled active
+edges sorted across subrows. Edge x values advance by their slope each
+subrow, new edges insert at their sorted position, and the activation
+index breaks equal-x ties in the same order the old stable sort used.
+It counts 468,675,991 Ir. Commit `eb28641b` orders segments by a
+counting sort on their activation subrow when the top range is small
+against the segment count, and keeps the stable sort otherwise. It
+counts 464,740,627 Ir on the tree measured for that commit. Two
+sibling commits landed on top during this front. Commit `a9072dcb`
+counts 463,769,108 Ir at `eb28641b`. The three commits from the RSS
+front on top of it count 464,370,104 Ir at `03275f26`. The final fork
+excess over upstream on this file is 3,614,661 Ir, under one percent
+and inside the A/A calibration band. PNG deflate, filtering and adler
+take 304,987,622 Ir in both binaries and do not change. Text shaping
+and layout take 5,412,038 Ir of self time in the fork and 2,610,912 Ir
+in upstream, so this file does not prove a shaping loss either. The
+upstream comparison on the real file is bound by shared PNG encoding
+and by small fork-only costs in per-fill allocation and edge list
+movement, which remain open below.
+
+Two ideas were measured and discarded. A stable insertion sort for
+active sets up to 32 edges counts 476,725,611 Ir against 476,496,737
+Ir for its parent. Active sets on text lines hold 30 to over 100 edges
+per subrow, so the threshold rarely triggers. Copy-shift insertion
+and bubble insertion in place of the memmove shifts count
+488,208,417 Ir against 468,675,991 Ir for the maintained active set.
+Bounds-checked per-element copies cost more than bulk memmove here.
+
+Guard profiles on the other corpus files at the counting sort commit
+count 1,887,182,754 Ir on `large-illustration.svg` against
+1,905,680,300 Ir for the fork at `9a79c953`, and 1,567,310,237 Ir on
+`gradient-filter.svg` against 1,572,168,885 Ir. Both files keep
+byte-identical PNG output. Renders of all seven corpus files at the
+final head match the `9a79c953` fork binary byte for byte. The strict
+suite passes 1859 of 1859 tests at the final code head, and
+`known-diffs.txt` stays empty. The gated wall run in
+`bench/results/2026-12-23-text-ab-1/` used upstream at `d08bae06` and
+the fork at `03275f26` with 7 timed reps and 2 warmup reps per file
+under the `--max-load1 2` guard. It passed the gate at load1 1.71
+after two refused attempts at 3.99 and 3.18. Concurrent cargo and
+rustc processes from other fronts were recorded at its start, so
+absolute times sit above the quietest runs. On `text-heavy-real.svg`
+the medians are 109.783 ms upstream and 100.955 ms fork, a ratio of
+0.9196. That ratio sits inside the final A/A calibration band of
+0.8983 to 1.0631, so the wall run does not prove a fork win or loss
+on this file. The Ir totals above carry the load-free comparison.
+The stripped fork binary in that run is 4,134,568 bytes against
+3,937,992 bytes upstream. Peak fork RSS on `text-heavy-real.svg` is
+16,336 KiB against 23,848 KiB upstream in that run. The streaming
+alpha commits from the RSS front sit in that head.
+
 ### Visual suite fidelity
 
 The suite compares straight RGBA pixels and counts a pixel as different
