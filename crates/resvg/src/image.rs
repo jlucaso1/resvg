@@ -193,7 +193,7 @@ mod raster_images {
             height,
             &[device_rect],
             usvg::FillRule::NonZero,
-            false,
+            true,
             &paint,
         );
         Some(())
