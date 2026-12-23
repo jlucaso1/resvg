@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::render::Context;
-use crate::surface::{Layer, Surface, apply_alpha_mask, composite_over};
+use crate::surface::{Layer, Surface, apply_alpha_mask_rgba, composite_over};
 
 pub fn apply(clip: &usvg::ClipPath, transform: usvg::Transform, target: &mut Surface<'_>) {
     let Some(mut clip_layer) = Layer::new(target.width(), target.height()) else {
@@ -19,8 +19,7 @@ pub fn apply(clip: &usvg::ClipPath, transform: usvg::Transform, target: &mut Sur
         apply(nested, transform, target);
     }
 
-    let alphas: Vec<u8> = clip_layer.data.chunks_exact(4).map(|px| px[3]).collect();
-    apply_alpha_mask(target, &alphas);
+    apply_alpha_mask_rgba(target, &clip_layer.data);
 }
 
 fn draw_children(parent: &usvg::Group, transform: usvg::Transform, surface: &mut Surface<'_>) {

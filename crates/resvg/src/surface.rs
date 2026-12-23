@@ -594,15 +594,12 @@ fn scale_premult(px: &mut [u8], m: u32) {
     }
 }
 
-/// Multiply destination pixels by a per-pixel alpha mask
-/// (one byte per pixel, same dimensions).
-pub fn apply_alpha_mask(dst: &mut Surface<'_>, mask: &[u8]) {
+/// Multiply destination pixels by the alpha channel of a
+/// premultiplied RGBA mask (same dimensions).
+pub fn apply_alpha_mask_rgba(dst: &mut Surface<'_>, mask: &[u8]) {
     let data = dst.data_mut();
-    for (i, chunk) in data.chunks_exact_mut(4).enumerate() {
-        if i >= mask.len() {
-            break;
-        }
-        scale_premult(chunk, u32::from(mask[i]));
+    for (chunk, mpx) in data.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        scale_premult(chunk, u32::from(mpx[3]));
     }
 }
 
@@ -729,7 +726,7 @@ mod tests {
         let mut data = vec![200u8, 100, 50, 255];
         {
             let mut s = Surface::new(&mut data, 1, 1);
-            apply_alpha_mask(&mut s, &[128]);
+            apply_alpha_mask_rgba(&mut s, &[0, 0, 0, 128]);
         }
         assert_eq!(data, vec![100, 50, 25, 128]);
     }

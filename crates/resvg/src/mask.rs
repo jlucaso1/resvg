@@ -6,7 +6,7 @@ use crate::flatten::Subpath;
 use crate::paint::Paint;
 use crate::raster::fill_polygons;
 use crate::render::Context;
-use crate::surface::{Layer, apply_alpha_mask, apply_luminance_mask};
+use crate::surface::{Layer, apply_alpha_mask_rgba, apply_luminance_mask};
 
 pub fn apply(mask: &usvg::Mask, ctx: &Context, transform: usvg::Transform, target: &mut Layer) {
     if mask.root().children().is_empty() {
@@ -49,8 +49,7 @@ pub fn apply(mask: &usvg::Mask, ctx: &Context, transform: usvg::Transform, targe
             &Paint::Solid([255, 255, 255, 255]),
         );
         region_layer.surface().draw_batch(&batch);
-        let alphas: Vec<u8> = region_layer.data.chunks_exact(4).map(|px| px[3]).collect();
-        apply_alpha_mask(&mut mask_layer.surface(), &alphas);
+        apply_alpha_mask_rgba(&mut mask_layer.surface(), &region_layer.data);
     }
 
     if let Some(nested) = mask.mask() {
@@ -68,8 +67,7 @@ pub fn apply(mask: &usvg::Mask, ctx: &Context, transform: usvg::Transform, targe
             apply_luminance_mask(&mut target.surface(), &mask_layer.data);
         }
         usvg::MaskType::Alpha => {
-            let alphas: Vec<u8> = mask_layer.data.chunks_exact(4).map(|px| px[3]).collect();
-            apply_alpha_mask(&mut target.surface(), &alphas);
+            apply_alpha_mask_rgba(&mut target.surface(), &mask_layer.data);
         }
     }
 }
