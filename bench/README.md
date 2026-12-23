@@ -233,6 +233,108 @@ python3 bench/bench.py \
 
 The repeat runs used the same command with different output folders.
 
+### Gradient front runs
+
+These runs measure the gradient-filter front on top of the final runs
+above. The fork binary is commit `41cc70e860763c068b80b0f0abb289abbbc27558`.
+That head holds two commits from this front, `e7f3cec3` (pad gradient
+span fills) and `41cc70e8` (normal layer compositing), rebased onto
+`7ee2a304` from a sibling front. Upstream is commit
+`d08bae066591076d8a77abf5b834ad19b91ea9c2` as above. Both binaries were
+built with `cargo build --release -p resvg --bin resvg` on this machine.
+The stripped fork binary is 4,200,104 bytes, the same byte count as at
+`de4a9a10`. The unstripped fork binary is 5,591,792 bytes. Upstream sizes
+are unchanged from the final runs.
+No `t3-lock` binary was on PATH for these runs either. `bench.py` took
+its flock on `/tmp/opencode/bench.lock` and each run passed the
+`--max-load1 2` check after taking the lock and before measuring. The
+recorded concurrent build list at the start of each run is empty. The
+load value stored in `results.json` is sampled when the results file is
+written, after measuring.
+
+The A/B run is in `results/2026-12-23-gradient-ab-1/`. It used 7 timed
+reps and 2 warmup reps per file.
+
+| file | upstream median ms | fork median ms | fork/upstream | upstream RSS KiB | fork RSS KiB |
+|---|---|---|---|---|---|
+| gradient-filter.svg | 284.2 | 344.6 | 1.2125 | 16,292 | 16,964 |
+| icon-medium.svg | 11.7 | 11.6 | 0.9884 | 11,396 | 11,396 |
+| icon-small.svg | 5.0 | 4.5 | 0.8968 | 11,404 | 11,400 |
+| large-illustration.svg | 387.4 | 454.2 | 1.1724 | 30,304 | 31,448 |
+| strokes.svg | 262.8 | 184.3 | 0.7015 | 14,544 | 15,616 |
+| text-heavy.svg | 38.3 | 46.8 | 1.2214 | 19,364 | 19,532 |
+
+The corpus total of the per-file medians is 989.5 ms upstream and
+1,046.1 ms for the fork, a ratio of 1.0572. The final run above measured
+1.2340 at older commits. The gradient-filter ratio there was 1.3846
+against 1.2125 here. Upstream medians moved between the two runs, so
+compare ratios across runs and read the per-file table inside this run
+for the current state. The large-illustration and strokes ratios also
+moved. Commit `7ee2a304` from the sibling front is part of this head and
+this front did not isolate its share on those files.
+Peak median RSS over the corpus is 31,448 KiB for the fork on
+large-illustration, against 31,408 KiB in the final run. On
+gradient-filter the fork peak is 16,964 KiB, against 16,956 KiB in the
+final run. Both differences sit inside run-to-run RSS noise.
+
+The calibration run in `results/2026-12-23-gradient-aa-1/` used the
+upstream binary in both slots, with the same rep counts. Load rose while
+it measured, and absolute times in that run sit well above the A/B run.
+Treat its band with care. Slot ratios there are 0.9675 on
+gradient-filter, 1.0217 on icon-medium, 1.2916 on icon-small, 1.1219 on
+large-illustration, 0.9911 on strokes and 0.9138 on text-heavy. The
+icon-small ratio comes from medians near 5 ms, where small absolute
+changes move the ratio a lot.
+
+Instruction counts for `gradient-filter.svg` come from callgrind Ir on
+one render per binary. Ir counts executed instructions and does not
+depend on machine load. The fork binary at `c4d455f` executed
+2,020,735,313 Ir. Upstream executed 1,349,583,177 Ir. The fork binary at
+`41cc70e8` executed 1,622,914,030 Ir, which is 397,821,283 fewer
+instructions than the fork at `c4d455f`. The gradient span commit
+without the compositing commit executed 1,804,967,638 Ir, measured
+before the rebase onto `7ee2a304`. One render of the baseline
+`c4d455f` binary
+also matched these counts through `perf stat` instructions within
+0.01 percent.
+Before this front, the largest fork-only Ir costs on this file were
+`blend_pixel` at 222,782,160 and the pad gradient sampling calls at
+about 426,000,000 combined (`LowpSink::put`, both `ramp_float` clones,
+`sample_lowp_bytes`, `sample_straight_float`, `radial_t_value` and the
+lowp sweep). PNG compression cost 794,122,943 Ir in the fork and
+794,095,965 Ir in upstream, so that part is shared. The filtra kernels
+also match upstream to the instruction. After this front, the gradient
+span, its blend helper and the lowp sweep total about 210,000,000 Ir,
+and `blend_pixel` no longer appears among the top costs because normal
+compositing runs in the specialized loop. Pattern sampling stays the
+largest remaining fork-only cost on this file at about 285,000,000 Ir
+across the sampled sink and tile sampling. This front did not change
+pattern or image sampling.
+
+The cargo integration suite at `41cc70e8` passed 1859 tests and failed
+0 in strict mode. `known-diffs.txt` is empty and unchanged. A separate
+check rendered all 1850 suite SVGs and all six corpus files through the
+CLI at width 300 with the baseline fork binary at `c4d455f` and with the
+binary at `41cc70e8`, with the same font arguments. Every PNG file and
+exit code matched byte for byte.
+
+The commands behind these runs were these:
+
+```sh
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/upstream-resvg \
+  --upstream-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --fork-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --reps 7 --warmup 2 --max-load1 2 \
+  --corpus bench/corpus-generated --out bench/results/2026-12-23-gradient-aa-1
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/fork-resvg \
+  --upstream-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --fork-commit 41cc70e860763c068b80b0f0abb289abbbc27558 \
+  --reps 7 --warmup 2 --max-load1 2 \
+  --corpus bench/corpus-generated --out bench/results/2026-12-23-gradient-ab-1
+```
+
 ### Fidelity calibration
 
 The cargo integration suite ran in the fork tree.
