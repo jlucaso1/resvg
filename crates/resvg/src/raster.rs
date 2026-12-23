@@ -842,6 +842,71 @@ pub fn fill_polygons_sampled_exact(
     sweep(polys, rule, FillMode::Exact, width, height, &mut sink);
 }
 
+/// Coverage sink recording per-pixel alpha bytes.
+struct CoverageSink {
+    data: Vec<u8>,
+    width: u32,
+    ox: i32,
+    oy: i32,
+}
+
+impl FillSink for CoverageSink {
+    fn span(&mut self, x0: i32, x1: i32, y: i32) {
+        let row = ((y - self.oy) as usize) * self.width as usize;
+        for x in x0..x1 {
+            self.data[row + (x - self.ox) as usize] = 255;
+        }
+    }
+
+    fn pixel(&mut self, x: i32, y: i32, coverage: f64) {
+        let idx = ((y - self.oy) as usize) * self.width as usize + (x - self.ox) as usize;
+        self.data[idx] = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Supersampled coverage alpha map over the polygons' device
+/// bounding box, returned with its origin. Used for
+/// antialiased layer boundary coverage when compositing a
+/// transformed layer.
+pub(crate) fn coverage_map(polys: &[Subpath], width: u32, height: u32) -> (Vec<u8>, u32, i32, i32) {
+    let (mut minx, mut miny) = (f64::INFINITY, f64::INFINITY);
+    let (mut maxx, mut maxy) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for sub in polys {
+        for p in &sub.points {
+            minx = minx.min(p.0);
+            miny = miny.min(p.1);
+            maxx = maxx.max(p.0);
+            maxy = maxy.max(p.1);
+        }
+    }
+    if !minx.is_finite() {
+        return (Vec::new(), 0, 0, 0);
+    }
+    let col0 = minx.floor().max(0.0) as i32;
+    let col1 = maxx.ceil().min(f64::from(width)) as i32;
+    let row0 = miny.floor().max(0.0) as i32;
+    let row1 = maxy.ceil().min(f64::from(height)) as i32;
+    if col1 <= col0 || row1 <= row0 {
+        return (Vec::new(), 0, col0, row0);
+    }
+    let w = (col1 - col0) as u32;
+    let mut sink = CoverageSink {
+        data: vec![0u8; (w * (row1 - row0) as u32) as usize],
+        width: w,
+        ox: col0,
+        oy: row0,
+    };
+    sweep(
+        polys,
+        usvg::FillRule::NonZero,
+        FillMode::Super,
+        width,
+        height,
+        &mut sink,
+    );
+    (sink.data, w, col0, row0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FillMode {
     Super,

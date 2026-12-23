@@ -257,18 +257,22 @@ fn blend_pixel(
                 usvg::BlendMode::Difference => sc + dc - two((sc * da).min(dc * sa)),
                 usvg::BlendMode::Exclusion => sc + dc - two(sc * dc),
                 usvg::BlendMode::Overlay => {
-                    sc * inv(da) + dc * inv(sa) + if two(dc) <= da {
-                        two(sc * dc)
-                    } else {
-                        sa * da - two((da - dc) * (sa - sc))
-                    }
+                    sc * inv(da)
+                        + dc * inv(sa)
+                        + if two(dc) <= da {
+                            two(sc * dc)
+                        } else {
+                            sa * da - two((da - dc) * (sa - sc))
+                        }
                 }
                 usvg::BlendMode::HardLight => {
-                    sc * inv(da) + dc * inv(sa) + if two(sc) <= sa {
-                        two(sc * dc)
-                    } else {
-                        sa * da - two((da - dc) * (sa - sc))
-                    }
+                    sc * inv(da)
+                        + dc * inv(sa)
+                        + if two(sc) <= sa {
+                            two(sc * dc)
+                        } else {
+                            sa * da - two((da - dc) * (sa - sc))
+                        }
                 }
                 usvg::BlendMode::SoftLight => {
                     let m = if da > 0.0 { dc / da } else { 0.0 };
@@ -444,6 +448,27 @@ pub fn composite_transformed(
         mix(top, bot, fy)
     };
 
+    // Antialiased boundary coverage of the transformed layer
+    // rect, as a pattern fill of the rect would produce.
+    let rect_poly = crate::flatten::Subpath {
+        points: corners
+            .iter()
+            .map(|&(x, y)| rest.apply(x + f64::from(layer_x), y + f64::from(layer_y)))
+            .collect(),
+        closed: true,
+    };
+    let (cov_data, cov_w, cov_ox, cov_oy) =
+        crate::raster::coverage_map(&[rect_poly], dst.width, dst.height);
+    let coverage_at = |x: i32, y: i32| -> f64 {
+        let cx = x - cov_ox;
+        let cy = y - cov_oy;
+        if cx < 0 || cy < 0 || cx as u32 >= cov_w {
+            return 0.0;
+        }
+        let idx = cy as usize * cov_w as usize + cx as usize;
+        cov_data.get(idx).map_or(0.0, |&a| f64::from(a) / 255.0)
+    };
+
     let dstride = dst.width as usize * 4;
     let data = dst.data_mut();
     for y in y0..y1 {
@@ -453,9 +478,16 @@ pub fn composite_transformed(
             if lx < 0.0 || ly < 0.0 || lx > f64::from(layer.width) || ly > f64::from(layer.height) {
                 continue;
             }
-            let sp = sample(lx, ly);
+            let cov = coverage_at(x, y);
+            if cov <= 0.0 {
+                continue;
+            }
+            let mut sp = sample(lx, ly);
             if sp[3] <= 0.0 {
                 continue;
+            }
+            for c in &mut sp {
+                *c *= cov;
             }
             let di = y as usize * dstride + x as usize * 4;
             let dpx = [data[di], data[di + 1], data[di + 2], data[di + 3]];
