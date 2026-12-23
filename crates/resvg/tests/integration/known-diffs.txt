@@ -37,10 +37,7 @@ tests/painting/marker/orient=auto-on-M-L-L
 tests/painting/marker/orient=auto-on-M-L-L-Z-Z-Z
 tests/painting/marker/with-an-image-child
 tests/painting/marker/with-viewBox-and-preserveAspectRatio=slice
-tests/painting/mix-blend-mode/color
-tests/painting/mix-blend-mode/hue
 tests/painting/mix-blend-mode/opacity-on-element
-tests/painting/mix-blend-mode/saturation
 tests/painting/stroke-linejoin/arcs
 tests/painting/stroke-linejoin/bevel
 tests/painting/stroke-linejoin/miter
