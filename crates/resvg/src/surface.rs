@@ -502,13 +502,12 @@ pub fn composite_transformed(
             let u = crate::paint::mad32(xf, inv.sx, crate::paint::mad32(yf, inv.kx, inv.tx));
             let v = crate::paint::mad32(xf, inv.ky, crate::paint::mad32(yf, inv.sy, inv.ty));
             let sp32 = layer_bilinear(&layer.data, layer.width, layer.height, u, v);
-            if sp32[3] <= 0.0 {
+            let cov_byte = (cov * 255.0).round().clamp(0.0, 255.0) as u32;
+            let cov32 = cov_byte as f32 * (1.0 / 255.0);
+            if sp32[3] * cov32 <= 0.0 {
                 continue;
             }
-            let sp: [f64; 4] = std::array::from_fn(|i| f64::from(sp32[i]) * 255.0 * cov);
-            if sp[3] <= 0.0 {
-                continue;
-            }
+            let sp: [f64; 4] = std::array::from_fn(|i| f64::from(sp32[i] * cov32) * 255.0);
             let di = y as usize * dstride + x as usize * 4;
             let dpx = [data[di], data[di + 1], data[di + 2], data[di + 3]];
             let out = blend_pixel(dpx, sp, opacity, mode);

@@ -798,6 +798,36 @@ impl Paint {
         }
     }
 
+    /// Premultiplied f32 sample in 0..1 units for pattern and
+    /// image paints, as the old backend shader pipeline
+    /// produced before blending.
+    pub fn sample_premult32(&self, x: f64, y: f64) -> Option<[f32; 4]> {
+        match self {
+            Paint::Pattern {
+                tile,
+                inv,
+                opacity,
+                sampling,
+            } => {
+                let (u, v) = apply_shader_inv(inv, x, y);
+                let mut c = sample_tile(tile, u, v, true, *sampling);
+                for channel in &mut c {
+                    *channel *= *opacity as f32;
+                }
+                Some(c)
+            }
+            Paint::Image {
+                tile,
+                inv,
+                sampling,
+            } => {
+                let (u, v) = apply_shader_inv(inv, x, y);
+                Some(sample_tile(tile, u, v, false, *sampling))
+            }
+            _ => None,
+        }
+    }
+
     /// Straight colour bytes from the low-precision gradient
     /// stage, when this paint carries lowp linear data.
     pub fn sample_lowp_bytes(&self, x: f64, y: f64) -> Option<[u8; 4]> {
@@ -899,26 +929,8 @@ impl Paint {
                 let a = c[3] / 255.0;
                 [c[0] * a, c[1] * a, c[2] * a, c[3]]
             }
-            Paint::Pattern {
-                tile,
-                inv,
-                opacity,
-                sampling,
-            } => {
-                let (u, v) = apply_shader_inv(inv, x, y);
-                let mut c = sample_tile(tile, u, v, true, *sampling);
-                for channel in &mut c {
-                    *channel *= *opacity as f32;
-                }
-                to_premult255(c)
-            }
-            Paint::Image {
-                tile,
-                inv,
-                sampling,
-            } => {
-                let (u, v) = apply_shader_inv(inv, x, y);
-                to_premult255(sample_tile(tile, u, v, false, *sampling))
+            Paint::Pattern { .. } | Paint::Image { .. } => {
+                to_premult255(self.sample_premult32(x, y).unwrap_or([0.0; 4]))
             }
         }
     }

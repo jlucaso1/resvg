@@ -178,6 +178,28 @@ fn blend_sampled(dst: &mut [u8], sample: [f64; 4], coverage: f64) {
     }
 }
 
+/// Blend one premultiplied f32 sample (0..1 units) over a
+/// premultiplied destination pixel, source-over, with coverage
+/// scaling in f32 and one rounding on store, as in the old
+/// backend pipeline.
+fn blend_sampled32(dst: &mut [u8], sample: [f32; 4], coverage: f64) {
+    const FACTOR: f32 = 1.0 / 255.0;
+    let cov_byte = (coverage * 255.0).round().clamp(0.0, 255.0) as u32;
+    if cov_byte == 0 {
+        return;
+    }
+    let cov = cov_byte as f32 * FACTOR;
+    let sa = sample[3] * cov;
+    let inv_sa = 1.0 - sa;
+    for c in 0..4 {
+        let s = sample[c] * cov;
+        let d = f32::from(dst[c]) * FACTOR;
+        let out = crate::paint::mad32(d, inv_sa, s);
+        let v = out.max(0.0).min(1.0) * 255.0;
+        dst[c] = v.round_ties_even().clamp(0.0, 255.0) as u8;
+    }
+}
+
 /// Fill sink for sampled paints (patterns and images). Each
 /// covered pixel samples the paint at its centre and blends into
 /// the premultiplied target bytes directly. No per-pixel geometry
@@ -202,8 +224,12 @@ impl SampledSink<'_> {
         if idx + 4 > self.data.len() {
             return;
         }
-        let sample = self.paint.sample_premult(x as f64 + 0.5, y as f64 + 0.5);
         let data = &mut self.data[idx..idx + 4];
+        if let Some(src32) = self.paint.sample_premult32(x as f64 + 0.5, y as f64 + 0.5) {
+            blend_sampled32(data, src32, coverage);
+            return;
+        }
+        let sample = self.paint.sample_premult(x as f64 + 0.5, y as f64 + 0.5);
         blend_sampled(data, sample, coverage);
     }
 }
