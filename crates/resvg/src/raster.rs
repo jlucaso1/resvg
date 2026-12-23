@@ -750,8 +750,33 @@ fn fill_supersampled<S: FillSink>(
         acc[idx] = if tmp >= 256 { 255 } else { tmp as u8 };
     };
 
-    let mut order: Vec<usize> = (0..segs.len()).collect();
-    order.sort_by_key(|&i| segs[i].top);
+    let mut order: Vec<usize>;
+    {
+        let min_top = segs.iter().map(|s| s.top).min().unwrap_or(0);
+        let max_top = segs.iter().map(|s| s.top).max().unwrap_or(0);
+        let range = (i64::from(max_top) - i64::from(min_top) + 1) as usize;
+        if range <= 8 * segs.len() + 1024 {
+            let mut pos = vec![0u32; range];
+            for s in &segs {
+                pos[(i64::from(s.top) - i64::from(min_top)) as usize] += 1;
+            }
+            let mut sum = 0u32;
+            for count in &mut pos {
+                let n = *count;
+                *count = sum;
+                sum += n;
+            }
+            order = vec![0usize; segs.len()];
+            for (idx, s) in segs.iter().enumerate() {
+                let bucket = (i64::from(s.top) - i64::from(min_top)) as usize;
+                order[pos[bucket] as usize] = idx;
+                pos[bucket] += 1;
+            }
+        } else {
+            order = (0..segs.len()).collect();
+            order.sort_by_key(|&i| segs[i].top);
+        }
+    }
     let sy0 = row0 * 4;
     let sy1 = row1 * 4;
     // Active edges stay sorted by (x, activation order). The
