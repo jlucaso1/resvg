@@ -1,16 +1,9 @@
 tests/filters/enable-background/with-transform
-tests/filters/feDiffuseLighting/complex-transform
 tests/filters/feFlood/complex-transform
-tests/filters/feGaussianBlur/complex-transform
 tests/filters/feImage/link-on-an-element-with-complex-transform
 tests/filters/feImage/link-to-an-element-with-transform
 tests/filters/feImage/svg
-tests/filters/feOffset/complex-transform
-tests/filters/fePointLight/complex-transform
-tests/filters/feSpotLight/complex-transform
-tests/filters/feTile/complex-transform
 tests/filters/feTurbulence/complex-transform
-tests/filters/filter/transform-on-shape-with-filter-region
 tests/filters/filter/with-multiple-transforms-1
 tests/masking/clipPath/clip-path-with-transform-on-text
 tests/masking/mask/with-clip-path
