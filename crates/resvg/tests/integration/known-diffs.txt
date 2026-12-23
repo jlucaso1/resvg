@@ -120,8 +120,10 @@ tests/text/color-font/compound-emojis-and-coordinates-list
 tests/text/color-font/mixed-text-rtl
 tests/text/direction/rtl
 tests/text/direction/rtl-with-vertical-writing-mode
+tests/text/dominant-baseline/different-alignment-baseline-on-tspan
 tests/text/font-kerning/none
 tests/text/font-size/named-value
+tests/text/letter-spacing/on-Arabic
 tests/text/text-anchor/inheritance-3
 tests/text/text-decoration/indirect-with-multiple-colors
 tests/text/text-decoration/tspan-decoration
