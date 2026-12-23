@@ -167,10 +167,21 @@ def compare(ref, got):
             "diff_pct": None,
             "pass": False,
         }
+    npx = rw * rh
+    if rdata == gdata:
+        return {
+            "size_match": True,
+            "ref_size": [rw, rh],
+            "got_size": [gw, gh],
+            "mean_abs_diff": 0.0,
+            "max_diff": 0,
+            "diff_pixels_gt1": 0,
+            "diff_pct": 0.0,
+            "pass": True,
+        }
     total = 0
     max_diff = 0
     diff_pixels = 0
-    npx = rw * rh
     for i in range(npx):
         o = i * 4
         ra, ga = rdata[o + 3], gdata[o + 3]
@@ -304,8 +315,12 @@ def cmd_cli(args) -> int:
             )
         )
     records = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        for i, rec in enumerate(ex.map(render_one, tasks)):
+    try:
+        executor = concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs)
+    except (OSError, RuntimeError):
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
+    with executor as ex:
+        for i, rec in enumerate(ex.map(render_one, tasks, chunksize=8)):
             records.append(rec)
             if (i + 1) % 200 == 0:
                 print(f"{i + 1}/{len(tasks)}", file=sys.stderr)
