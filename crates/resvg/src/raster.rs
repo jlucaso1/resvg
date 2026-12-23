@@ -742,8 +742,10 @@ fn fill_supersampled<S: FillSink>(
         return;
     }
     let cols = (col1 - col0) as usize;
-    let rows = (row1 - row0) as usize;
-    let mut alpha = vec![0u8; cols * rows];
+    // One pixel row of supersampled alpha. Contributions to a row
+    // arrive from its four subrows, which are consecutive, so the
+    // row emits and clears before the next row starts.
+    let mut alpha = vec![0u8; cols];
 
     let add_catch = |acc: &mut [u8], idx: usize, v: u8| {
         let tmp = u16::from(acc[idx]) + u16::from(v);
@@ -812,92 +814,90 @@ fn fill_supersampled<S: FillSink>(
             active.insert(pos, (x, seg.delta, si, seq));
         }
         active.retain(|a| segs[a.2].bottom > sy);
-        if active.is_empty() {
-            continue;
-        }
-        let py = sy / 4;
-        let s = sy % 4;
-        let max_value: u8 = (64 - ((s + 1) >> 2)) as u8;
-        let row_off = ((py - row0) as usize) * cols;
-        let mut span = |li: usize, ri: usize| {
-            let xl = seg_x_sub(&segs[li], sy).max(col0 * 4);
-            let xr = seg_x_sub(&segs[ri], sy).min(col1 * 4);
-            if xr <= xl {
-                return;
-            }
-            let fb = xl & 3;
-            let fe = xr & 3;
-            let n = (xr >> 2) - (xl >> 2) - 1;
-            if n < 0 {
-                let v = ((fe - fb) << 4) as u8;
-                add_catch(&mut alpha, row_off + ((xl >> 2) - col0) as usize, v);
-            } else {
-                let mut first = xl >> 2;
-                let mut count = n;
-                if fb != 0 {
-                    let v = ((4 - fb) << 4) as u8;
-                    add_catch(&mut alpha, row_off + ((xl >> 2) - col0) as usize, v);
-                    first += 1;
+        if !active.is_empty() {
+            let s = sy % 4;
+            let max_value: u8 = (64 - ((s + 1) >> 2)) as u8;
+            let mut span = |li: usize, ri: usize| {
+                let xl = seg_x_sub(&segs[li], sy).max(col0 * 4);
+                let xr = seg_x_sub(&segs[ri], sy).min(col1 * 4);
+                if xr <= xl {
+                    return;
+                }
+                let fb = xl & 3;
+                let fe = xr & 3;
+                let n = (xr >> 2) - (xl >> 2) - 1;
+                if n < 0 {
+                    let v = ((fe - fb) << 4) as u8;
+                    add_catch(&mut alpha, ((xl >> 2) - col0) as usize, v);
                 } else {
-                    count += 1;
+                    let mut first = xl >> 2;
+                    let mut count = n;
+                    if fb != 0 {
+                        let v = ((4 - fb) << 4) as u8;
+                        add_catch(&mut alpha, ((xl >> 2) - col0) as usize, v);
+                        first += 1;
+                    } else {
+                        count += 1;
+                    }
+                    let istart = (first - col0) as usize;
+                    let iend = istart + count as usize;
+                    for a in &mut alpha[istart..iend] {
+                        *a = a.saturating_add(max_value);
+                    }
+                    if fe != 0 {
+                        let idx = ((xr >> 2) - col0) as usize;
+                        alpha[idx] = alpha[idx].saturating_add((fe << 4) as u8);
+                    }
                 }
-                let istart = row_off + ((first - col0) as usize);
-                let iend = istart + count as usize;
-                for a in &mut alpha[istart..iend] {
-                    *a = a.saturating_add(max_value);
-                }
-                if fe != 0 {
-                    let idx = row_off + ((xr >> 2) - col0) as usize;
-                    alpha[idx] = alpha[idx].saturating_add((fe << 4) as u8);
-                }
-            }
-        };
-        match rule {
-            usvg::FillRule::NonZero => {
-                let mut winding: i32 = 0;
-                let mut start: Option<usize> = None;
-                for &(_, delta, ei, _) in &active {
-                    let before = winding;
-                    winding += delta;
-                    if before == 0 && winding != 0 {
-                        start = Some(ei);
-                    } else if before != 0 && winding == 0 {
-                        if let Some(s) = start.take() {
-                            span(s, ei);
+            };
+            match rule {
+                usvg::FillRule::NonZero => {
+                    let mut winding: i32 = 0;
+                    let mut start: Option<usize> = None;
+                    for &(_, delta, ei, _) in &active {
+                        let before = winding;
+                        winding += delta;
+                        if before == 0 && winding != 0 {
+                            start = Some(ei);
+                        } else if before != 0 && winding == 0 {
+                            if let Some(s) = start.take() {
+                                span(s, ei);
+                            }
                         }
                     }
                 }
-            }
-            usvg::FillRule::EvenOdd => {
-                for pair in active.chunks_exact(2) {
-                    span(pair[0].2, pair[1].2);
+                usvg::FillRule::EvenOdd => {
+                    for pair in active.chunks_exact(2) {
+                        span(pair[0].2, pair[1].2);
+                    }
                 }
             }
         }
-    }
-    for (ri, row_alpha) in alpha.chunks_exact(cols).enumerate() {
-        let row = row0 + ri as i32;
-        let mut x = col0;
-        let mut i = 0usize;
-        while x < col1 {
-            let a = row_alpha[i];
-            if a == 0 {
-                x += 1;
-                i += 1;
-                continue;
+        if sy % 4 == 3 {
+            let row = sy / 4;
+            let mut x = col0;
+            let mut i = 0usize;
+            while x < col1 {
+                let a = alpha[i];
+                if a == 0 {
+                    x += 1;
+                    i += 1;
+                    continue;
+                }
+                if a < 255 {
+                    sink.pixel(x, row, f64::from(a) / 255.0);
+                    x += 1;
+                    i += 1;
+                    continue;
+                }
+                let run_start = x;
+                while x < col1 && alpha[i] >= 255 {
+                    x += 1;
+                    i += 1;
+                }
+                sink.span(run_start, x, row);
             }
-            if a < 255 {
-                sink.pixel(x, row, f64::from(a) / 255.0);
-                x += 1;
-                i += 1;
-                continue;
-            }
-            let run_start = x;
-            while x < col1 && row_alpha[i] >= 255 {
-                x += 1;
-                i += 1;
-            }
-            sink.span(run_start, x, row);
+            alpha.fill(0);
         }
     }
 }
