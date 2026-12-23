@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::flatten::Subpath;
-use crate::paint::{Paint, RiscoPaint};
+use crate::paint::{Paint, RiscoPaint, ramp_float_pad};
 use risco::Paint as _;
 
 #[derive(Clone, Copy)]
@@ -311,10 +311,112 @@ impl LowpSink<'_> {
     }
 }
 
+/// Blend one full-coverage lowp sample over a pixel. This is
+/// the coverage-255 case of the arithmetic in `LowpSink::put`:
+/// `div255(v * 255)` is `v` for every byte `v`, so the opaque
+/// case copies the straight bytes and the premultiplied case
+/// drops the coverage multiplies.
+#[inline]
+fn blend_lowp_full(dst: &mut [u8], straight: [u32; 4], opaque: bool) {
+    if opaque {
+        dst[0] = straight[0] as u8;
+        dst[1] = straight[1] as u8;
+        dst[2] = straight[2] as u8;
+        dst[3] = 255;
+        return;
+    }
+    let ab = straight[3];
+    let rest = 255 - ab;
+    for channel in 0..3 {
+        let p = div255(straight[channel] * ab);
+        let out = p + div255(u32::from(dst[channel]) * rest);
+        dst[channel] = out.min(255) as u8;
+    }
+    let out_a = ab + div255(u32::from(dst[3]) * rest);
+    dst[3] = out_a.min(255) as u8;
+}
+
+impl LowpSink<'_> {
+    /// Fill one full-coverage span along a single row slice,
+    /// hoisting row constants out of the per-pixel sampling.
+    /// Paints without a span form return false without
+    /// touching the target, and the caller falls back to
+    /// per-pixel `put`.
+    fn span_fast(&mut self, x0: i32, x1: i32, y: i32) -> bool {
+        enum Fast<'a> {
+            Linear(&'a crate::paint::LowpLinear),
+            Radial(crate::paint::ConcentricRadial<'a>),
+        }
+        let paint = self.paint;
+        let fast = match paint {
+            Paint::Linear {
+                lowp: Some(lowp), ..
+            } if lowp.t_values_monotonic() => Fast::Linear(lowp),
+            _ => match paint.concentric_radial() {
+                Some(radial) => Fast::Radial(radial),
+                None => return false,
+            },
+        };
+        let width = self.width as usize;
+        if y < 0 || x0 < 0 || x1 < x0 || x1 as usize > width {
+            return false;
+        }
+        let row_start = ((y as usize) * width + x0 as usize) * 4;
+        let row_end = row_start + ((x1 - x0) as usize) * 4;
+        let Some(row) = self.data.get_mut(row_start..row_end) else {
+            return false;
+        };
+        let opaque = self.opaque;
+        match fast {
+            Fast::Linear(lowp) => {
+                let yf = (y as f64 + 0.5) as f32;
+                let yterm = lowp.row_term(yf);
+                let mut idx = 0usize;
+                for (dst, x) in row.chunks_exact_mut(4).zip(x0..x1) {
+                    let xf = (x as f64 + 0.5) as f32;
+                    let straight = lowp.sample_bytes_row(xf, yterm, &mut idx).map(u32::from);
+                    blend_lowp_full(dst, straight, opaque);
+                }
+            }
+            Fast::Radial(radial) => {
+                let inv = radial.inv;
+                let yf = y as f64 + 0.5;
+                let cy = inv.c * yf;
+                let dy = inv.d * yf;
+                let ey2 = if inv.b == 0.0 {
+                    let ey = dy + inv.f - radial.fy;
+                    ey * ey
+                } else {
+                    0.0
+                };
+                for (dst, x) in row.chunks_exact_mut(4).zip(x0..x1) {
+                    let xf = x as f64 + 0.5;
+                    let px = inv.a * xf + cy + inv.e;
+                    let ex = px - radial.fx;
+                    let ss = if inv.b == 0.0 {
+                        ex * ex + ey2
+                    } else {
+                        let py = inv.b * xf + dy + inv.f;
+                        let ey = py - radial.fy;
+                        ex * ex + ey * ey
+                    };
+                    let t = (ss.sqrt() - radial.fr) / radial.dr;
+                    let c = ramp_float_pad(radial.stops, t);
+                    let straight = std::array::from_fn(|i| c[i].round().clamp(0.0, 255.0) as u32);
+                    blend_lowp_full(dst, straight, opaque);
+                }
+            }
+        }
+        true
+    }
+}
+
 impl FillSink for LowpSink<'_> {
     fn span(&mut self, x0: i32, x1: i32, y: i32) {
-        for x in x0..x1 {
-            self.put(x, y, 255);
+        if !self.span_fast(x0, x1, y) {
+            for x in x0..x1 {
+                self.put(x, y, 255);
+            }
         }
     }
 
@@ -337,6 +439,7 @@ pub(crate) struct SolidSink<'a> {
 }
 
 impl SolidSink<'_> {
+    #[inline(always)]
     fn put(&mut self, x: i32, y: i32, cov: u32) {
         if x < 0 || y < 0 {
             return;
@@ -1605,5 +1708,154 @@ mod tests {
         for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
             assert!(a.abs_diff(*b) <= 1, "byte {i}: batch {a}, sampled {b}");
         }
+    }
+
+    /// Reference lowp sink driving `put` per pixel, as spans
+    /// did before the span fast path.
+    struct RefLowp<'a>(LowpSink<'a>);
+
+    impl FillSink for RefLowp<'_> {
+        fn span(&mut self, x0: i32, x1: i32, y: i32) {
+            for x in x0..x1 {
+                self.0.put(x, y, 255);
+            }
+        }
+
+        fn pixel(&mut self, x: i32, y: i32, coverage: f64) {
+            let cov = (coverage * 255.0).round().clamp(0.0, 255.0) as u32;
+            self.0.put(x, y, cov);
+        }
+    }
+
+    fn lowp_span_matches_put(paint: &Paint, polys: &[Subpath], w: u32, h: u32) {
+        let mut fill_data = vec![0u8; (w * h * 4) as usize];
+        let mut ref_data = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in fill_data.chunks_exact_mut(4).enumerate() {
+            let v = [
+                (i * 37 % 251) as u8,
+                (i * 91 % 241) as u8,
+                (i * 53 % 239) as u8,
+                (i * 71 % 256) as u8,
+            ];
+            px.copy_from_slice(&v);
+        }
+        ref_data.copy_from_slice(&fill_data);
+        fill_polygons_lowp(
+            &mut fill_data,
+            w,
+            h,
+            polys,
+            usvg::FillRule::NonZero,
+            true,
+            paint,
+        );
+        let mut sink = RefLowp(LowpSink {
+            paint,
+            data: &mut ref_data,
+            width: w,
+            opaque: paint.is_opaque_gradient(),
+        });
+        sweep(
+            polys,
+            usvg::FillRule::NonZero,
+            FillMode::Super,
+            w,
+            h,
+            &mut sink,
+        );
+        assert_eq!(fill_data, ref_data);
+    }
+
+    #[test]
+    fn lowp_linear_span_matches_put() {
+        use crate::paint::{LowpLinear, Spread, Stop};
+        use usvg::Transform;
+        let stops = vec![
+            Stop {
+                offset: 0.0,
+                color: [230.0, 40.0, 90.0, 200.0],
+            },
+            Stop {
+                offset: 0.45,
+                color: [20.0, 200.0, 120.0, 128.0],
+            },
+            Stop {
+                offset: 1.0,
+                color: [30.0, 60.0, 240.0, 255.0],
+            },
+        ];
+        // Gradient vector pointing left, so the row parameter
+        // decreases with x.
+        let lowp = LowpLinear::new(
+            Transform::identity(),
+            Transform::identity(),
+            24.0,
+            2.0,
+            4.0,
+            18.0,
+            &stops,
+        );
+        let paint = Paint::Linear {
+            stops,
+            spread: Spread::Pad,
+            linear_rgb: false,
+            inv: crate::affine::Affine::IDENTITY,
+            x1: 24.0,
+            y1: 2.0,
+            x2: 4.0,
+            y2: 18.0,
+            lowp,
+        };
+        let polys = vec![Subpath {
+            points: vec![(1.5, 1.5), (27.5, 3.0), (25.0, 19.5), (2.0, 17.0)],
+            closed: true,
+        }];
+        lowp_span_matches_put(&paint, &polys, 30, 22);
+    }
+
+    #[test]
+    fn lowp_radial_span_matches_put() {
+        use crate::affine::Affine;
+        use crate::paint::{Spread, Stop};
+        let stops = vec![
+            Stop {
+                offset: 0.0,
+                color: [250.0, 240.0, 200.0, 255.0],
+            },
+            Stop {
+                offset: 0.4,
+                color: [90.0, 170.0, 230.0, 160.0],
+            },
+            Stop {
+                offset: 1.0,
+                color: [5.0, 40.0, 90.0, 255.0],
+            },
+        ];
+        // Rotated inverse mapping, so the row term varies
+        // with x as well.
+        let paint = Paint::Radial {
+            stops,
+            spread: Spread::Pad,
+            linear_rgb: false,
+            inv: Affine {
+                a: 0.8,
+                b: 0.3,
+                c: -0.2,
+                d: 0.9,
+                e: 2.0,
+                f: 3.0,
+            },
+            cx: 14.0,
+            cy: 10.0,
+            r: 12.0,
+            fx: 14.0,
+            fy: 10.0,
+            fr: 0.0,
+        };
+        let polys = vec![Subpath {
+            points: vec![(0.5, 0.5), (29.5, 1.0), (28.0, 21.5), (1.0, 20.0)],
+            closed: true,
+        }];
+        lowp_span_matches_put(&paint, &polys, 30, 22);
     }
 }

@@ -273,6 +273,46 @@ fn ramp_float(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [f64;
     to_f(stops[stops.len() - 1].color)
 }
 
+/// `ramp_float` specialised for pad spread without linearRGB
+/// interpolation. Every arithmetic step matches the general
+/// path, so the returned colours are identical.
+#[inline]
+pub(crate) fn ramp_float_pad(stops: &[Stop], t: f64) -> [f64; 4] {
+    if stops.is_empty() {
+        return [0.0; 4];
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= stops[0].offset {
+        return stops[0].color;
+    }
+    if t >= stops[stops.len() - 1].offset {
+        return stops[stops.len() - 1].color;
+    }
+    for pair in stops.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t < b.offset {
+            let span = b.offset - a.offset;
+            if span <= 0.0 {
+                return b.color;
+            }
+            let lt = ((t - a.offset) / span).clamp(0.0, 1.0);
+            return [
+                a.color[0] + (b.color[0] - a.color[0]) * lt,
+                a.color[1] + (b.color[1] - a.color[1]) * lt,
+                a.color[2] + (b.color[2] - a.color[2]) * lt,
+                a.color[3] + (b.color[3] - a.color[3]) * lt,
+            ];
+        }
+        if t == b.offset {
+            let has_dup = stops.iter().filter(|s| s.offset == t).count() > 1;
+            if !has_dup {
+                return b.color;
+            }
+        }
+    }
+    stops[stops.len() - 1].color
+}
+
 fn ramp(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [u8; 4] {
     let c = ramp_float(stops, t, spread, linear_rgb);
     std::array::from_fn(|i| c[i].round().clamp(0.0, 255.0) as u8)
@@ -362,6 +402,7 @@ pub struct LowpLinear {
     factors: Vec<[f32; 4]>,
     biases: Vec<[f32; 4]>,
     t_values: Vec<f32>,
+    monotonic_t: bool,
 }
 
 impl LowpLinear {
@@ -468,11 +509,13 @@ impl LowpLinear {
         biases.push(c_l);
         t_values.push(t_l.clamp(0.0, 1.0));
 
+        let monotonic_t = t_values.windows(2).all(|w| w[0] <= w[1]);
         Some(Self {
             m: [m_ts.sx, m_ts.ky, m_ts.kx, m_ts.sy, m_ts.tx, m_ts.ty],
             factors,
             biases,
             t_values,
+            monotonic_t,
         })
     }
 
@@ -485,6 +528,11 @@ impl LowpLinear {
                 idx += 1;
             }
         }
+        self.color_at(t, idx)
+    }
+
+    #[inline]
+    fn color_at(&self, t: f32, idx: usize) -> [u8; 4] {
         let f = self.factors[idx];
         let b = self.biases[idx];
         let mut out = [0u8; 4];
@@ -495,6 +543,37 @@ impl LowpLinear {
         let va = mad32(t, f[3], b[3]) * 255.0 + 0.5;
         out[3] = (va as u32).min(255) as u8;
         out
+    }
+
+    /// True when successive `t_values` never decrease, so a
+    /// segment cursor moved up or down along a row lands on the
+    /// same segment as a full scan.
+    pub fn t_values_monotonic(&self) -> bool {
+        self.monotonic_t
+    }
+
+    /// Row term of the sample matrix at row coordinate `yf`,
+    /// computed once per row. `sample_bytes_row` feeds it to
+    /// the same outer multiply-add `sample_bytes` computes per
+    /// pixel, so the parameter values are identical.
+    pub fn row_term(&self, yf: f32) -> f32 {
+        mad32(yf, self.m[2], self.m[4])
+    }
+
+    /// Sample at device x coordinate `xf` with the row term
+    /// from `row_term`. The caller keeps `idx` across the row
+    /// and passes 0 for the first pixel. Only valid when
+    /// `t_values_monotonic` holds.
+    #[inline]
+    pub fn sample_bytes_row(&self, xf: f32, yterm: f32, idx: &mut usize) -> [u8; 4] {
+        let t = mad32(xf, self.m[0], yterm);
+        while *idx + 1 < self.t_values.len() && t >= self.t_values[*idx + 1] {
+            *idx += 1;
+        }
+        while *idx > 0 && t < self.t_values[*idx] {
+            *idx -= 1;
+        }
+        self.color_at(t, *idx)
     }
 }
 
@@ -537,6 +616,17 @@ pub enum Paint {
         inv: Affine,
         sampling: Sampling,
     },
+}
+
+/// Span sampling data for a pad concentric radial gradient.
+/// See `Paint::concentric_radial`.
+pub struct ConcentricRadial<'a> {
+    pub stops: &'a [Stop],
+    pub inv: Affine,
+    pub fx: f64,
+    pub fy: f64,
+    pub fr: f64,
+    pub dr: f64,
 }
 
 impl Paint {
@@ -858,6 +948,46 @@ impl Paint {
             } => *spread == Spread::Pad && *fr == 0.0 && fx == cx && fy == cy,
             _ => false,
         }
+    }
+
+    /// Data for the span path of a pad concentric radial
+    /// gradient without linearRGB interpolation. The condition
+    /// and the parameter formula match the concentric branch
+    /// of `radial_t_value`, so span samples match `ramp` over
+    /// that branch exactly. Returns `None` for every other
+    /// radial paint.
+    pub fn concentric_radial(&self) -> Option<ConcentricRadial<'_>> {
+        let Paint::Radial {
+            stops,
+            spread: Spread::Pad,
+            linear_rgb: false,
+            inv,
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            fr,
+        } = self
+        else {
+            return None;
+        };
+        let (dx, dy) = (cx - fx, cy - fy);
+        if dx * dx + dy * dy >= 1e-12 {
+            return None;
+        }
+        let dr = r - fr;
+        if dr.abs() < 1e-12 {
+            return None;
+        }
+        Some(ConcentricRadial {
+            stops,
+            inv: *inv,
+            fx: *fx,
+            fy: *fy,
+            fr: *fr,
+            dr,
+        })
     }
 
     /// True when every gradient stop is opaque.
