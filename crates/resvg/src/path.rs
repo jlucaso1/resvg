@@ -76,6 +76,36 @@ fn stroke_path(
     // outline curves in device space, as the old backend did.
     let res_scale = crate::curve_stroke::compute_resolution_scale(transform);
     let dash = stroke.dasharray().map(|array| (array, stroke.dashoffset()));
+
+    // Solid hairline strokes take the antialiased hairline
+    // walker, as in the old backend.
+    if let Paint::Solid(color) = paint {
+        if let Some(factor) =
+            crate::curve_stroke::hairline_coverage(transform, stroke.width().get(), aa)
+        {
+            let segs = crate::curve_stroke::user_segments(path.data());
+            let dashed = crate::curve_stroke::dashed_user_segments(&segs, dash, res_scale)?;
+            let (premult, alpha, opaque) = crate::raster::solid_hairline_premult(color, factor);
+            let (width, height) = (surface.width(), surface.height());
+            let clip = usvg::IntRect::from_xywh(0, 0, width, height)?;
+            let mut sink = crate::raster::SolidSink::new_hairline(
+                surface.data_mut(),
+                width,
+                premult,
+                alpha,
+                opaque,
+            );
+            crate::curve_stroke::stroke_hairline(
+                &dashed,
+                transform,
+                stroke.linecap(),
+                clip,
+                &mut sink,
+            );
+            return Some(());
+        }
+    }
+
     let outline = crate::curve_stroke::stroke_outline(
         path.data(),
         stroke.width().get(),

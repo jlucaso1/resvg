@@ -276,7 +276,7 @@ impl Mul<f32> for Pt {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
-enum Seg {
+pub(crate) enum Seg {
     MoveTo(Pt),
     LineTo(Pt),
     QuadTo(Pt, Pt),
@@ -2964,6 +2964,1395 @@ pub fn stroke_outline(
         }
     }
     builder.finish()
+}
+
+// Antialiased hairline stroking, following the Skia hairline
+// walker (SkScan_Hairline) as implemented by the tiny-skia
+// scan module. Used for solid strokes at most one device
+// pixel wide, where the old backend drew hairlines instead
+// of stroking outlines.
+
+type FDot6 = i32;
+type FDot16 = i32;
+
+const FDOT16_ONE: FDot16 = 1 << 16;
+const FDOT16_HALF: FDot16 = 1 << 15;
+
+fn fdot6_from_f32(n: f32) -> FDot6 {
+    (n * 64.0) as i32
+}
+
+fn fdot6_floor(n: FDot6) -> i32 {
+    n >> 6
+}
+
+fn fdot6_ceil(n: FDot6) -> i32 {
+    (n + 63) >> 6
+}
+
+fn fdot6_round(n: FDot6) -> i32 {
+    (n + 32) >> 6
+}
+
+fn fdot6_to_fdot16(n: FDot6) -> FDot16 {
+    n << 10
+}
+
+fn fdot16_floor_to_i32(x: FDot16) -> i32 {
+    x >> 16
+}
+
+fn fdot16_ceil_to_i32(x: FDot16) -> i32 {
+    (x + FDOT16_ONE - 1) >> 16
+}
+
+fn fdot16_fast_div(a: FDot6, b: FDot6) -> FDot16 {
+    debug_assert!(b != 0);
+    a.wrapping_shl(16) / b
+}
+
+fn fdot6_small_scale(value: u8, dot6: FDot6) -> u8 {
+    ((i32::from(value) * dot6) >> 6) as u8
+}
+
+fn i32_to_alpha(a: i32) -> u8 {
+    (a & 0xff) as u8
+}
+
+fn saturate_from_f32(x: f32) -> i32 {
+    const MAX_FITS: f32 = 2147483520.0;
+    const MIN_FITS: f32 = -MAX_FITS;
+    let x = if x < MAX_FITS { x } else { MAX_FITS };
+    let x = if x > MIN_FITS { x } else { MIN_FITS };
+    x as i32
+}
+
+/// Coverage sink for the hairline walker. Alpha values are
+/// coverage bytes in 0..255, matching the old backend blitter
+/// runs.
+pub trait HairBlitter {
+    fn blit_v(&mut self, x: u32, y: u32, height: u32, alpha: u8);
+    fn blit_anti_h(
+        &mut self,
+        x: u32,
+        y: u32,
+        aa: &mut [u8],
+        runs: &mut [Option<std::num::NonZeroU16>],
+    );
+    fn blit_anti_h2(&mut self, x: u32, y: u32, alpha0: u8, alpha1: u8);
+    fn blit_anti_v2(&mut self, x: u32, y: u32, alpha0: u8, alpha1: u8);
+}
+
+fn alpha_runs_break_at(aa: &mut [u8], runs: &mut [Option<std::num::NonZeroU16>], mut x: i32) {
+    let mut alpha_i = 0usize;
+    let mut run_i = 0usize;
+    while x > 0 {
+        let n = runs[run_i].unwrap().get();
+        let n_usize = usize::from(n);
+        let n_i32 = i32::from(n);
+        if x < n_i32 {
+            aa[alpha_i + x as usize] = aa[alpha_i];
+            runs[0] = std::num::NonZeroU16::new(x as u16);
+            runs[x as usize] = std::num::NonZeroU16::new((n_i32 - x) as u16);
+            break;
+        }
+        run_i += n_usize;
+        alpha_i += n_usize;
+        x -= n_i32;
+    }
+}
+
+fn compute_anti_width(runs: &[Option<std::num::NonZeroU16>]) -> u32 {
+    let mut i = 0usize;
+    let mut width = 0u32;
+    while let Some(count) = runs[i] {
+        width += u32::from(count.get());
+        i += usize::from(count.get());
+    }
+    width
+}
+
+struct RectClipBlitter<'a> {
+    blitter: &'a mut dyn HairBlitter,
+    clip: usvg::IntRect,
+}
+
+impl HairBlitter for RectClipBlitter<'_> {
+    fn blit_anti_h(
+        &mut self,
+        x: u32,
+        y: u32,
+        mut antialias: &mut [u8],
+        mut runs: &mut [Option<std::num::NonZeroU16>],
+    ) {
+        fn y_in_rect(y: u32, rect: usvg::IntRect) -> bool {
+            (y as i32 - rect.top()) < rect.height() as i32
+        }
+
+        if !y_in_rect(y, self.clip) || x >= self.clip.right() as u32 {
+            return;
+        }
+
+        let mut x0 = x as i32;
+        let mut x1 = x0 + compute_anti_width(runs) as i32;
+
+        if x1 <= self.clip.left() {
+            return;
+        }
+
+        debug_assert!(x0 < x1);
+        if x0 < self.clip.left() {
+            let dx = self.clip.left() - x0;
+            alpha_runs_break_at(antialias, runs, dx);
+            antialias = &mut antialias[dx as usize..];
+            runs = &mut runs[dx as usize..];
+            x0 = self.clip.left();
+        }
+
+        debug_assert!(x0 < x1 && runs[(x1 - x0) as usize].is_none());
+        if x1 > self.clip.right() {
+            x1 = self.clip.right();
+            alpha_runs_break_at(antialias, runs, x1 - x0);
+            runs[(x1 - x0) as usize] = None;
+        }
+
+        debug_assert!(x0 < x1 && runs[(x1 - x0) as usize].is_none());
+        debug_assert!(compute_anti_width(runs) as i32 == x1 - x0);
+
+        self.blitter.blit_anti_h(x0 as u32, y, antialias, runs);
+    }
+
+    fn blit_v(&mut self, x: u32, y: u32, height: u32, alpha: u8) {
+        fn x_in_rect(x: u32, rect: usvg::IntRect) -> bool {
+            (x as i32 - rect.left()) < rect.width() as i32
+        }
+
+        if !x_in_rect(x, self.clip) {
+            return;
+        }
+
+        let mut y0 = y as i32;
+        let mut y1 = y0 + height as i32;
+
+        if y0 < self.clip.top() {
+            y0 = self.clip.top();
+        }
+        if y1 > self.clip.bottom() {
+            y1 = self.clip.bottom();
+        }
+
+        if y0 < y1 {
+            self.blitter.blit_v(x, y0 as u32, (y1 - y0) as u32, alpha);
+        }
+    }
+
+    fn blit_anti_h2(&mut self, x: u32, y: u32, alpha0: u8, alpha1: u8) {
+        self.blit_anti_h(
+            x,
+            y,
+            &mut [alpha0, alpha1],
+            &mut [
+                std::num::NonZeroU16::new(1),
+                std::num::NonZeroU16::new(1),
+                None,
+            ],
+        );
+    }
+
+    fn blit_anti_v2(&mut self, x: u32, y: u32, alpha0: u8, alpha1: u8) {
+        self.blit_anti_h(
+            x,
+            y,
+            &mut [alpha0],
+            &mut [std::num::NonZeroU16::new(1), None],
+        );
+        self.blit_anti_h(
+            x,
+            y + 1,
+            &mut [alpha1],
+            &mut [std::num::NonZeroU16::new(1), None],
+        );
+    }
+}
+
+fn call_hline_blitter(
+    mut x: u32,
+    y: Option<u32>,
+    mut count: u32,
+    alpha: u8,
+    blitter: &mut dyn HairBlitter,
+) {
+    const HLINE_STACK_BUFFER: usize = 100;
+
+    loop {
+        let mut n = count.min(HLINE_STACK_BUFFER as u32);
+        debug_assert!(n <= u16::MAX as u32);
+        let mut aa = vec![alpha; n as usize];
+        let mut runs: Vec<Option<std::num::NonZeroU16>> = vec![None; n as usize + 1];
+        runs[0] = std::num::NonZeroU16::new(n as u16);
+        if let Some(y) = y {
+            blitter.blit_anti_h(x, y, &mut aa, &mut runs);
+        }
+        x += n;
+
+        if n >= count || count == 0 {
+            break;
+        }
+        count -= n;
+        n = count;
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ClipRect {
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+}
+
+impl ClipRect {
+    fn left(&self) -> f32 {
+        self.l
+    }
+    fn top(&self) -> f32 {
+        self.t
+    }
+    fn right(&self) -> f32 {
+        self.r
+    }
+    fn bottom(&self) -> f32 {
+        self.b
+    }
+    fn width(&self) -> f32 {
+        self.r - self.l
+    }
+    fn height(&self) -> f32 {
+        self.b - self.t
+    }
+    fn from_ltrb(l: f32, t: f32, r: f32, b: f32) -> Option<Self> {
+        if r > l && b > t {
+            Some(ClipRect { l, t, r, b })
+        } else {
+            None
+        }
+    }
+    fn outset(&self, dx: f32, dy: f32) -> Self {
+        ClipRect {
+            l: self.l - dx,
+            t: self.t - dy,
+            r: self.r + dx,
+            b: self.b + dy,
+        }
+    }
+}
+
+fn sect_with_horizontal(src: &[Pt; 2], y: f32) -> f32 {
+    let dy = src[1].y - src[0].y;
+    if dy.is_nearly_zero() {
+        (src[0].x + src[1].x) * 0.5
+    } else {
+        let x0 = f64::from(src[0].x);
+        let y0 = f64::from(src[0].y);
+        let x1 = f64::from(src[1].x);
+        let y1 = f64::from(src[1].y);
+        let result = x0 + (f64::from(y) - y0) * (x1 - x0) / (y1 - y0);
+        pin_unsorted_f64(result, x0, x1) as f32
+    }
+}
+
+fn sect_with_vertical(src: &[Pt; 2], x: f32) -> f32 {
+    let dx = src[1].x - src[0].x;
+    if dx.is_nearly_zero() {
+        (src[0].y + src[1].y) * 0.5
+    } else {
+        let x0 = f64::from(src[0].x);
+        let y0 = f64::from(src[0].y);
+        let x1 = f64::from(src[1].x);
+        let y1 = f64::from(src[1].y);
+        let result = y0 + (f64::from(x) - x0) * (y1 - y0) / (x1 - x0);
+        result as f32
+    }
+}
+
+fn sect_clamp_with_vertical(src: &[Pt; 2], x: f32) -> f32 {
+    let y = sect_with_vertical(src, x);
+    pin_unsorted_f32(y, src[0].y, src[1].y)
+}
+
+fn pin_unsorted_f32(value: f32, mut limit0: f32, mut limit1: f32) -> f32 {
+    if limit1 < limit0 {
+        std::mem::swap(&mut limit0, &mut limit1);
+    }
+    debug_assert!(limit0 <= limit1);
+    if value < limit0 {
+        limit0
+    } else if value > limit1 {
+        limit1
+    } else {
+        value
+    }
+}
+
+fn pin_unsorted_f64(value: f64, mut limit0: f64, mut limit1: f64) -> f64 {
+    if limit1 < limit0 {
+        std::mem::swap(&mut limit0, &mut limit1);
+    }
+    debug_assert!(limit0 <= limit1);
+    if value < limit0 {
+        limit0
+    } else if value > limit1 {
+        limit1
+    } else {
+        value
+    }
+}
+
+fn nested_lt(a: f32, b: f32, dim: f32) -> bool {
+    a <= b && (a < b || dim > 0.0)
+}
+
+fn contains_no_empty_check(outer: &ClipRect, inner: &ClipRect) -> bool {
+    outer.left() <= inner.left()
+        && outer.top() <= inner.top()
+        && outer.right() >= inner.right()
+        && outer.bottom() >= inner.bottom()
+}
+
+fn line_intersect(src: &[Pt; 2], clip: &ClipRect, dst: &mut [Pt; 2]) -> bool {
+    let bounds = ClipRect::from_ltrb(
+        src[0].x.min(src[1].x),
+        src[0].y.min(src[1].y),
+        src[0].x.max(src[1].x),
+        src[0].y.max(src[1].y),
+    );
+
+    if let Some(bounds) = bounds {
+        if contains_no_empty_check(clip, &bounds) {
+            dst.copy_from_slice(src);
+            return true;
+        }
+
+        if nested_lt(bounds.right(), clip.left(), bounds.width())
+            || nested_lt(clip.right(), bounds.left(), bounds.width())
+            || nested_lt(bounds.bottom(), clip.top(), bounds.height())
+            || nested_lt(clip.bottom(), bounds.top(), bounds.height())
+        {
+            return false;
+        }
+    }
+
+    let (index0, index1) = if src[0].y < src[1].y { (0, 1) } else { (1, 0) };
+
+    let mut tmp = *src;
+
+    if tmp[index0].y < clip.top() {
+        tmp[index0] = Pt::from_xy(sect_with_horizontal(src, clip.top()), clip.top());
+    }
+
+    if tmp[index1].y > clip.bottom() {
+        tmp[index1] = Pt::from_xy(sect_with_horizontal(src, clip.bottom()), clip.bottom());
+    }
+
+    let (index0, index1) = if tmp[0].x < tmp[1].x { (0, 1) } else { (1, 0) };
+
+    if tmp[index1].x <= clip.left() || tmp[index0].x >= clip.right() {
+        if tmp[0].x != tmp[1].x || tmp[0].x < clip.left() || tmp[0].x > clip.right() {
+            return false;
+        }
+    }
+
+    if tmp[index0].x < clip.left() {
+        tmp[index0] = Pt::from_xy(clip.left(), sect_with_vertical(src, clip.left()));
+    }
+
+    if tmp[index1].x > clip.right() {
+        tmp[index1] = Pt::from_xy(clip.right(), sect_with_vertical(src, clip.right()));
+    }
+
+    dst.copy_from_slice(&tmp);
+    true
+}
+
+fn anti_hair_line_rgn(points: &[Pt], clip: Option<usvg::IntRect>, blitter: &mut dyn HairBlitter) {
+    let max = 32767.0;
+    let fixed_bounds = ClipRect::from_ltrb(-max, -max, max, max).unwrap();
+
+    let clip_bounds = clip.map(|c| {
+        ClipRect {
+            l: c.left() as f32,
+            t: c.top() as f32,
+            r: c.right() as f32,
+            b: c.bottom() as f32,
+        }
+        .outset(1.0, 1.0)
+    });
+
+    for i in 0..points.len() - 1 {
+        let mut pts = [Pt::zero(); 2];
+
+        if !line_intersect(&[points[i], points[i + 1]], &fixed_bounds, &mut pts) {
+            continue;
+        }
+
+        if let Some(clip_bounds) = clip_bounds {
+            let tmp = pts;
+            if !line_intersect(&tmp, &clip_bounds, &mut pts) {
+                continue;
+            }
+        }
+
+        let x0 = fdot6_from_f32(pts[0].x);
+        let y0 = fdot6_from_f32(pts[0].y);
+        let x1 = fdot6_from_f32(pts[1].x);
+        let y1 = fdot6_from_f32(pts[1].y);
+
+        if let Some(clip) = clip {
+            let left = x0.min(x1);
+            let top = y0.min(y1);
+            let right = x0.max(x1);
+            let bottom = y0.max(y1);
+
+            let ir = usvg::IntRect::from_ltrb(
+                fdot6_floor(left) - 1,
+                fdot6_floor(top) - 1,
+                fdot6_ceil(right) + 1,
+                fdot6_ceil(bottom) + 1,
+            );
+            let ir = match ir {
+                Some(v) => v,
+                None => return,
+            };
+
+            if clip.intersect(&ir).is_none() {
+                continue;
+            }
+
+            if !clip.contains(&ir) {
+                if let Some(subclip) = clip.intersect(&ir) {
+                    do_anti_hairline(x0, y0, x1, y1, Some(subclip), blitter);
+                }
+                continue;
+            }
+        }
+
+        do_anti_hairline(x0, y0, x1, y1, None, blitter);
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum BlitterKind {
+    HLine,
+    Horish,
+    VLine,
+    Vertish,
+}
+
+fn bad_int(x: i32) -> i32 {
+    x & -x
+}
+
+fn any_bad_ints(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    (bad_int(a) | bad_int(b) | bad_int(c) | bad_int(d)) >> 31
+}
+
+fn contribution_64(ordinate: FDot6) -> i32 {
+    let result = ((ordinate - 1) & 63) + 1;
+    debug_assert!(result > 0 && result <= 64);
+    result
+}
+
+fn hair_draw_cap(
+    blitter: &mut dyn HairBlitter,
+    kind: BlitterKind,
+    x: u32,
+    mut fy: FDot16,
+    slope: FDot16,
+    mod64: i32,
+) -> FDot16 {
+    fy += FDOT16_ONE / 2;
+    fy = fy.max(0);
+    match kind {
+        BlitterKind::HLine => {
+            let y = (fy >> 16) as u32;
+            let a = i32_to_alpha(fy >> 8);
+
+            let mut ma = fdot6_small_scale(a, mod64);
+            if ma != 0 {
+                call_hline_blitter(x, Some(y), 1, ma, blitter);
+            }
+
+            ma = fdot6_small_scale(255 - a, mod64);
+            if ma != 0 {
+                call_hline_blitter(x, y.checked_sub(1), 1, ma, blitter);
+            }
+
+            fy - FDOT16_ONE / 2
+        }
+        BlitterKind::Horish => {
+            let lower_y = (fy >> 16) as u32;
+            let a = i32_to_alpha(fy >> 8);
+            let a0 = fdot6_small_scale(255 - a, mod64);
+            let a1 = fdot6_small_scale(a, mod64);
+            blitter.blit_anti_v2(x, lower_y.max(1) - 1, a0, a1);
+
+            fy + slope - FDOT16_ONE / 2
+        }
+        BlitterKind::VLine => {
+            let x_px = (fy >> 16) as u32;
+            let a = i32_to_alpha(fy >> 8);
+
+            let mut ma = fdot6_small_scale(a, mod64);
+            if ma != 0 {
+                blitter.blit_v(x_px, x, 1, ma);
+            }
+
+            ma = fdot6_small_scale(255 - a, mod64);
+            if ma != 0 {
+                blitter.blit_v(x_px.max(1) - 1, x, 1, ma);
+            }
+
+            fy - FDOT16_ONE / 2
+        }
+        BlitterKind::Vertish => {
+            let x_px = (fy >> 16) as u32;
+            let a = i32_to_alpha(fy >> 8);
+            blitter.blit_anti_h2(
+                x_px.max(1) - 1,
+                x,
+                fdot6_small_scale(255 - a, mod64),
+                fdot6_small_scale(a, mod64),
+            );
+
+            fy + slope - FDOT16_ONE / 2
+        }
+    }
+}
+
+fn hair_draw_line(
+    blitter: &mut dyn HairBlitter,
+    kind: BlitterKind,
+    mut x: u32,
+    stop_x: u32,
+    mut fy: FDot16,
+    slope: FDot16,
+) -> FDot16 {
+    fy += FDOT16_ONE / 2;
+    match kind {
+        BlitterKind::HLine => {
+            let count = stop_x - x;
+            fy = fy.max(0);
+            let y = (fy >> 16) as u32;
+            let mut a = i32_to_alpha(fy >> 8);
+
+            if a != 0 {
+                call_hline_blitter(x, Some(y), count, a, blitter);
+            }
+
+            a = 255 - a;
+            if a != 0 {
+                call_hline_blitter(x, y.checked_sub(1), count, a, blitter);
+            }
+
+            fy - FDOT16_ONE / 2
+        }
+        BlitterKind::Horish => {
+            debug_assert!(x < stop_x);
+            loop {
+                fy = fy.max(0);
+                let lower_y = (fy >> 16) as u32;
+                let a = i32_to_alpha(fy >> 8);
+                blitter.blit_anti_v2(x, lower_y.max(1) - 1, 255 - a, a);
+                fy += slope;
+
+                x += 1;
+                if x >= stop_x {
+                    break;
+                }
+            }
+            fy - FDOT16_ONE / 2
+        }
+        BlitterKind::VLine => {
+            let count = stop_x - x;
+            fy = fy.max(0);
+            let x_px = (fy >> 16) as u32;
+            let mut a = i32_to_alpha(fy >> 8);
+
+            if a != 0 {
+                blitter.blit_v(x_px, x, count, a);
+            }
+
+            a = 255 - a;
+            if a != 0 {
+                blitter.blit_v(x_px.max(1) - 1, x, count, a);
+            }
+
+            fy - FDOT16_ONE / 2
+        }
+        BlitterKind::Vertish => {
+            debug_assert!(x < stop_x);
+            loop {
+                fy = fy.max(0);
+                let x_px = (fy >> 16) as u32;
+                let a = i32_to_alpha(fy >> 8);
+                blitter.blit_anti_h2(x_px.max(1) - 1, x, 255 - a, a);
+                fy += slope;
+
+                x += 1;
+                if x >= stop_x {
+                    break;
+                }
+            }
+            fy - FDOT16_ONE / 2
+        }
+    }
+}
+
+fn do_anti_hairline(
+    mut x0: FDot6,
+    mut y0: FDot6,
+    mut x1: FDot6,
+    mut y1: FDot6,
+    mut clip_opt: Option<usvg::IntRect>,
+    blitter: &mut dyn HairBlitter,
+) {
+    if any_bad_ints(x0, y0, x1, y1) != 0 {
+        return;
+    }
+
+    debug_assert!(fdot6_can_convert_to_fdot16(x0));
+    debug_assert!(fdot6_can_convert_to_fdot16(y0));
+    debug_assert!(fdot6_can_convert_to_fdot16(x1));
+    debug_assert!(fdot6_can_convert_to_fdot16(y1));
+
+    if (x1 - x0).abs() > fdot6_from_i32(511) || (y1 - y0).abs() > fdot6_from_i32(511) {
+        let hx = (x0 >> 1) + (x1 >> 1);
+        let hy = (y0 >> 1) + (y1 >> 1);
+        do_anti_hairline(x0, y0, hx, hy, clip_opt, blitter);
+        do_anti_hairline(hx, hy, x1, y1, clip_opt, blitter);
+        return;
+    }
+
+    let mut scale_start;
+    let mut scale_stop;
+    let mut istart;
+    let mut istop;
+    let mut fstart;
+    let slope;
+    let blitter_kind;
+
+    if (x1 - x0).abs() > (y1 - y0).abs() {
+        if x0 > x1 {
+            std::mem::swap(&mut x0, &mut x1);
+            std::mem::swap(&mut y0, &mut y1);
+        }
+
+        istart = fdot6_floor(x0);
+        istop = fdot6_ceil(x1);
+        fstart = fdot6_to_fdot16(y0);
+        if y0 == y1 {
+            slope = 0;
+            blitter_kind = BlitterKind::HLine;
+        } else {
+            slope = fdot16_fast_div(y1 - y0, x1 - x0);
+            debug_assert!(slope >= -FDOT16_ONE && slope <= FDOT16_ONE);
+            fstart += (slope * (32 - (x0 & 63)) + 32) >> 6;
+            blitter_kind = BlitterKind::Horish;
+        }
+
+        debug_assert!(istop > istart);
+        if istop - istart == 1 {
+            scale_start = x1 - x0;
+            debug_assert!(scale_start >= 0 && scale_start <= 64);
+            scale_stop = 0;
+        } else {
+            scale_start = 64 - (x0 & 63);
+            scale_stop = x1 & 63;
+        }
+
+        if let Some(clip) = clip_opt {
+            if istart >= clip.right() || istop <= clip.left() {
+                return;
+            }
+
+            if istart < clip.left() {
+                fstart += slope * (clip.left() - istart);
+                istart = clip.left();
+                scale_start = 64;
+                if istop - istart == 1 {
+                    scale_start = contribution_64(x1);
+                    scale_stop = 0;
+                }
+            }
+
+            if istop > clip.right() {
+                istop = clip.right();
+                scale_stop = 0;
+            }
+
+            debug_assert!(istart <= istop);
+            if istart == istop {
+                return;
+            }
+
+            let (mut top, mut bottom) = if slope >= 0 {
+                let top = fdot16_floor_to_i32(fstart - FDOT16_HALF);
+                let bottom =
+                    fdot16_ceil_to_i32(fstart + (istop - istart - 1) * slope + FDOT16_HALF);
+                (top, bottom)
+            } else {
+                let bottom = fdot16_ceil_to_i32(fstart + FDOT16_HALF);
+                let top = fdot16_floor_to_i32(fstart + (istop - istart - 1) * slope - FDOT16_HALF);
+                (top, bottom)
+            };
+
+            top -= 1;
+            bottom += 1;
+
+            if top >= clip.bottom() || bottom <= clip.top() {
+                return;
+            }
+
+            if clip.top() <= top && clip.bottom() >= bottom {
+                clip_opt = None;
+            }
+        }
+    } else {
+        if y0 > y1 {
+            std::mem::swap(&mut x0, &mut x1);
+            std::mem::swap(&mut y0, &mut y1);
+        }
+
+        istart = fdot6_floor(y0);
+        istop = fdot6_ceil(y1);
+        fstart = fdot6_to_fdot16(x0);
+        if x0 == x1 {
+            if y0 == y1 {
+                return;
+            }
+            slope = 0;
+            blitter_kind = BlitterKind::VLine;
+        } else {
+            slope = fdot16_fast_div(x1 - x0, y1 - y0);
+            debug_assert!(slope <= FDOT16_ONE && slope >= -FDOT16_ONE);
+            fstart += (slope * (32 - (y0 & 63)) + 32) >> 6;
+            blitter_kind = BlitterKind::Vertish;
+        }
+
+        debug_assert!(istop > istart);
+        if istop - istart == 1 {
+            scale_start = y1 - y0;
+            debug_assert!(scale_start >= 0 && scale_start <= 64);
+            scale_stop = 0;
+        } else {
+            scale_start = 64 - (y0 & 63);
+            scale_stop = y1 & 63;
+        }
+
+        if let Some(clip) = clip_opt {
+            if istart >= clip.bottom() || istop <= clip.top() {
+                return;
+            }
+
+            if istart < clip.top() {
+                fstart += slope * (clip.top() - istart);
+                istart = clip.top();
+                scale_start = 64;
+                if istop - istart == 1 {
+                    scale_start = contribution_64(y1);
+                    scale_stop = 0;
+                }
+            }
+            if istop > clip.bottom() {
+                istop = clip.bottom();
+                scale_stop = 0;
+            }
+
+            debug_assert!(istart <= istop);
+            if istart == istop {
+                return;
+            }
+
+            let (mut left, mut right) = if slope >= 0 {
+                let left = fdot16_floor_to_i32(fstart - FDOT16_HALF);
+                let right = fdot16_ceil_to_i32(fstart + (istop - istart - 1) * slope + FDOT16_HALF);
+                (left, right)
+            } else {
+                let right = fdot16_ceil_to_i32(fstart + FDOT16_HALF);
+                let left = fdot16_floor_to_i32(fstart + (istop - istart - 1) * slope - FDOT16_HALF);
+                (left, right)
+            };
+
+            left -= 1;
+            right += 1;
+
+            if left >= clip.right() || right <= clip.left() {
+                return;
+            }
+
+            if clip.left() <= left && clip.right() >= right {
+                clip_opt = None;
+            }
+        }
+    }
+
+    let mut clip_blitter;
+    let blitter: &mut dyn HairBlitter = if let Some(clip) = clip_opt {
+        clip_blitter = RectClipBlitter { blitter, clip };
+        &mut clip_blitter
+    } else {
+        blitter
+    };
+
+    debug_assert!(istart >= 0);
+    let mut istart = istart as u32;
+
+    debug_assert!(istop >= 0);
+    let istop = istop as u32;
+
+    fstart = hair_draw_cap(blitter, blitter_kind, istart, fstart, slope, scale_start);
+    istart += 1;
+    let full_spans = istop - istart - (scale_stop > 0) as u32;
+    if full_spans > 0 {
+        fstart = hair_draw_line(
+            blitter,
+            blitter_kind,
+            istart,
+            istart + full_spans,
+            fstart,
+            slope,
+        );
+    }
+
+    if scale_stop > 0 {
+        hair_draw_cap(blitter, blitter_kind, istop - 1, fstart, slope, scale_stop);
+    }
+}
+
+fn fdot6_from_i32(n: i32) -> FDot6 {
+    debug_assert!(n as i16 as i32 == n);
+    n << 6
+}
+
+fn fdot6_can_convert_to_fdot16(n: FDot6) -> bool {
+    let max_dot6 = i32::MAX >> (16 - 6);
+    n.abs() <= max_dot6
+}
+
+const MAX_CUBIC_SUBDIVIDE_LEVEL: u8 = 9;
+const MAX_QUAD_SUBDIVIDE_LEVEL: u8 = 5;
+
+fn extend_pts(
+    line_cap: usvg::LineCap,
+    prev_verb: Verb,
+    next_verb: Option<Verb>,
+    points: &mut [Pt],
+) {
+    debug_assert!(!points.is_empty());
+    debug_assert!(line_cap != usvg::LineCap::Butt);
+
+    let cap_outset = if line_cap == usvg::LineCap::Square {
+        0.5
+    } else {
+        FLOAT_PI / 8.0
+    };
+    if prev_verb == Verb::Move {
+        let first = points[0];
+        let mut offset = 0;
+        let mut controls = points.len() - 1;
+        let mut tangent;
+        loop {
+            offset += 1;
+            tangent = first - points[offset];
+
+            if !tangent.is_zero() {
+                break;
+            }
+
+            controls -= 1;
+            if controls == 0 {
+                break;
+            }
+        }
+
+        if tangent.is_zero() {
+            tangent = Pt::from_xy(1.0, 0.0);
+            controls = points.len() - 1;
+        } else {
+            tangent.normalize();
+        }
+
+        offset = 0;
+        loop {
+            points[offset].x += tangent.x * cap_outset;
+            points[offset].y += tangent.y * cap_outset;
+
+            offset += 1;
+            controls += 1;
+            if controls >= points.len() {
+                break;
+            }
+        }
+    }
+
+    if matches!(next_verb, Some(Verb::Move) | Some(Verb::Close) | None) {
+        let last = *points.last().unwrap();
+        let mut offset = points.len() - 1;
+        let mut controls = points.len() - 1;
+        let mut tangent;
+        loop {
+            offset -= 1;
+            tangent = last - points[offset];
+
+            if !tangent.is_zero() {
+                break;
+            }
+
+            controls -= 1;
+            if controls == 0 {
+                break;
+            }
+        }
+
+        if tangent.is_zero() {
+            tangent = Pt::from_xy(-1.0, 0.0);
+            controls = points.len() - 1;
+        } else {
+            tangent.normalize();
+        }
+
+        offset = points.len() - 1;
+        loop {
+            points[offset].x += tangent.x * cap_outset;
+            points[offset].y += tangent.y * cap_outset;
+
+            offset -= 1;
+            controls += 1;
+            if controls >= points.len() {
+                break;
+            }
+        }
+    }
+}
+
+fn hair_quad2(
+    points: &[Pt; 3],
+    clip: Option<usvg::IntRect>,
+    level: u8,
+    blitter: &mut dyn HairBlitter,
+) {
+    debug_assert!(level <= MAX_QUAD_SUBDIVIDE_LEVEL);
+
+    let coeff = QuadCoeff::from_points(points);
+
+    const MAX_POINTS: usize = (1 << MAX_QUAD_SUBDIVIDE_LEVEL) + 1;
+    let lines = 1usize << level;
+    debug_assert!(lines < MAX_POINTS);
+
+    let mut tmp = [Pt::zero(); MAX_POINTS];
+    tmp[0] = points[0];
+
+    let mut t = 0.0f32;
+    let dt = 1.0 / lines as f32;
+    for i in 1..lines {
+        t += dt;
+        tmp[i] = coeff.eval(t);
+    }
+
+    tmp[lines] = points[2];
+    anti_hair_line_rgn(&tmp[0..lines + 1], clip, blitter);
+}
+
+fn compute_quad_level(points: &[Pt; 3]) -> u8 {
+    let d = compute_int_quad_dist(points);
+    let mut level = (33 - d.leading_zeros()) >> 1;
+    if level > MAX_QUAD_SUBDIVIDE_LEVEL as u32 {
+        level = MAX_QUAD_SUBDIVIDE_LEVEL as u32;
+    }
+    level as u8
+}
+
+fn compute_int_quad_dist(points: &[Pt; 3]) -> u32 {
+    let dx = ((points[0].x + points[2].x).half() - points[1].x).abs();
+    let dy = ((points[0].y + points[2].y).half() - points[1].y).abs();
+
+    let idx = saturate_from_f32(dx.ceil()) as u32;
+    let idy = saturate_from_f32(dy.ceil()) as u32;
+
+    if idx > idy {
+        idx + (idy >> 1)
+    } else {
+        idy + (idx >> 1)
+    }
+}
+
+fn hair_cubic(points: &[Pt; 4], clip: Option<usvg::IntRect>, blitter: &mut dyn HairBlitter) {
+    if quick_cubic_niceness_check(points) {
+        hair_cubic2(points, clip, blitter);
+    } else {
+        let mut tmp = [Pt::zero(); 13];
+        let mut t_values = new_t_values();
+
+        let count = chop_cubic_at_max_curvature(points, &mut t_values, &mut tmp);
+        for i in 0..count {
+            let offset = i * 3;
+            let new_points: [Pt; 4] = tmp[offset..offset + 4].try_into().unwrap();
+            hair_cubic2(&new_points, clip, blitter);
+        }
+    }
+}
+
+fn quick_cubic_niceness_check(points: &[Pt; 4]) -> bool {
+    lt_90(points[1], points[0], points[3])
+        && lt_90(points[2], points[0], points[3])
+        && lt_90(points[1], points[3], points[0])
+        && lt_90(points[2], points[3], points[0])
+}
+
+fn lt_90(p0: Pt, pivot: Pt, p2: Pt) -> bool {
+    (p0 - pivot).dot(p2 - pivot) >= 0.0
+}
+
+fn hair_cubic2(points: &[Pt; 4], clip: Option<usvg::IntRect>, blitter: &mut dyn HairBlitter) {
+    let lines = compute_cubic_segments(points);
+    debug_assert!(lines > 0);
+    if lines == 1 {
+        anti_hair_line_rgn(&[points[0], points[3]], clip, blitter);
+        return;
+    }
+
+    let coeff = CubicCoeff::from_points(points);
+
+    const MAX_POINTS: usize = (1 << MAX_CUBIC_SUBDIVIDE_LEVEL) + 1;
+    debug_assert!(lines < MAX_POINTS);
+    let mut tmp = [Pt::zero(); MAX_POINTS];
+
+    let dt = 1.0 / lines as f32;
+    let mut t = 0.0f32;
+
+    tmp[0] = points[0];
+    for i in 1..lines {
+        t += dt;
+        tmp[i] = coeff.eval(t);
+    }
+
+    if tmp.iter().all(|p| p.is_finite()) {
+        tmp[lines] = points[3];
+        anti_hair_line_rgn(&tmp[0..lines + 1], clip, blitter);
+    }
+}
+
+fn compute_cubic_segments(points: &[Pt; 4]) -> usize {
+    let (p0, p1, p2, p3) = (points[0], points[1], points[2], points[3]);
+
+    let p13 = Pt::from_xy(
+        (1.0 / 3.0) * p3.x + (2.0 / 3.0) * p0.x,
+        (1.0 / 3.0) * p3.y + (2.0 / 3.0) * p0.y,
+    );
+    let p23 = Pt::from_xy(
+        (1.0 / 3.0) * p0.x + (2.0 / 3.0) * p3.x,
+        (1.0 / 3.0) * p0.y + (2.0 / 3.0) * p3.y,
+    );
+
+    let diff = (p1.x - p13.x)
+        .abs()
+        .max((p1.y - p13.y).abs())
+        .max((p2.x - p23.x).abs())
+        .max((p2.y - p23.y).abs());
+    let mut tol = 1.0 / 8.0;
+
+    for i in 0..MAX_CUBIC_SUBDIVIDE_LEVEL {
+        if diff < tol {
+            return 1 << i;
+        }
+        tol *= 4.0;
+    }
+
+    1 << MAX_CUBIC_SUBDIVIDE_LEVEL
+}
+
+fn chop_cubic_at_max_curvature(src: &[Pt; 4], t_values: &mut [NFE; 3], dst: &mut [Pt]) -> usize {
+    let mut roots = [NF::ZERO; 3];
+    let roots = find_cubic_max_curvature(src, &mut roots).to_vec();
+
+    let mut count = 0;
+    for root in roots {
+        if 0.0 < root.get() && root.get() < 1.0 {
+            t_values[count] = NFE::new_bounded(root.get());
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        dst[0..4].copy_from_slice(src);
+    } else {
+        chop_cubic_at(src, &t_values[0..count], dst);
+    }
+
+    count + 1
+}
+
+fn chop_cubic_at(src: &[Pt; 4], t_values: &[NFE], dst: &mut [Pt]) {
+    if t_values.is_empty() {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+    } else {
+        let mut t = t_values[0];
+        let mut cur: [Pt; 4] = *src;
+        let mut dst_offset = 0usize;
+        for i in 0..t_values.len() {
+            chop_cubic_at2(&cur, t, &mut dst[dst_offset..]);
+            if i == t_values.len() - 1 {
+                break;
+            }
+
+            dst_offset += 3;
+            cur = [
+                dst[dst_offset],
+                dst[dst_offset + 1],
+                dst[dst_offset + 2],
+                dst[dst_offset + 3],
+            ];
+
+            match valid_unit_divide(
+                t_values[i + 1].get() - t_values[i].get(),
+                1.0 - t_values[i].get(),
+            ) {
+                Some(n) => t = n,
+                None => {
+                    dst[dst_offset + 4] = cur[3];
+                    dst[dst_offset + 5] = cur[3];
+                    dst[dst_offset + 6] = cur[3];
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn seg_verb(seg: &Seg) -> Verb {
+    match seg {
+        Seg::MoveTo(_) => Verb::Move,
+        Seg::LineTo(_) => Verb::Line,
+        Seg::QuadTo(_, _) => Verb::Quad,
+        Seg::CubicTo(_, _, _) => Verb::Cubic,
+        Seg::Close => Verb::Close,
+    }
+}
+
+fn hairline_stroke_path_impl(
+    segs: &[Seg],
+    line_cap: usvg::LineCap,
+    clip: usvg::IntRect,
+    blitter: &mut dyn HairBlitter,
+) {
+    let cap_out = if line_cap == usvg::LineCap::Butt {
+        1.0
+    } else {
+        2.0
+    };
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    let mut any = false;
+    for seg in segs {
+        let pts: &[Pt] = match seg {
+            Seg::MoveTo(p) | Seg::LineTo(p) => std::slice::from_ref(p),
+            Seg::QuadTo(a, b) => &[*a, *b],
+            Seg::CubicTo(a, b, c) => &[*a, *b, *c],
+            Seg::Close => &[],
+        };
+        for p in pts {
+            any = true;
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    }
+    if !any {
+        return;
+    }
+    let Some(ibounds) = usvg::IntRect::from_ltrb(
+        (min_x - cap_out).floor() as i32,
+        (min_y - cap_out).floor() as i32,
+        (max_x + cap_out).ceil() as i32,
+        (max_y + cap_out).ceil() as i32,
+    ) else {
+        return;
+    };
+    if clip.intersect(&ibounds).is_none() {
+        return;
+    }
+
+    let mut prev_verb = Verb::Move;
+    let mut first_pt = Pt::zero();
+    let mut last_pt = Pt::zero();
+
+    for (index, segment) in segs.iter().enumerate() {
+        let verb = seg_verb(segment);
+        let next_verb = segs.get(index + 1).map(seg_verb);
+        let last_pt2;
+        match *segment {
+            Seg::MoveTo(p) => {
+                first_pt = p;
+                last_pt = p;
+                last_pt2 = p;
+            }
+            Seg::LineTo(p) => {
+                let mut points = [last_pt, p];
+                if line_cap != usvg::LineCap::Butt {
+                    extend_pts(line_cap, prev_verb, next_verb, &mut points);
+                }
+                anti_hair_line_rgn(&points, Some(clip), blitter);
+                last_pt = p;
+                last_pt2 = points[0];
+            }
+            Seg::QuadTo(p0, p1) => {
+                let mut points = [last_pt, p0, p1];
+                if line_cap != usvg::LineCap::Butt {
+                    extend_pts(line_cap, prev_verb, next_verb, &mut points);
+                }
+                let level = compute_quad_level(&points);
+                hair_quad2(&points, Some(clip), level, blitter);
+                last_pt = p1;
+                last_pt2 = points[0];
+            }
+            Seg::CubicTo(p0, p1, p2) => {
+                let mut points = [last_pt, p0, p1, p2];
+                if line_cap != usvg::LineCap::Butt {
+                    extend_pts(line_cap, prev_verb, next_verb, &mut points);
+                }
+                hair_cubic(&points, Some(clip), blitter);
+                last_pt = p2;
+                last_pt2 = points[0];
+            }
+            Seg::Close => {
+                let mut points = [last_pt, first_pt];
+                if line_cap != usvg::LineCap::Butt && prev_verb == Verb::Move {
+                    extend_pts(line_cap, prev_verb, next_verb, &mut points);
+                }
+                anti_hair_line_rgn(&points, Some(clip), blitter);
+                last_pt2 = points[0];
+            }
+        }
+
+        if line_cap != usvg::LineCap::Butt {
+            if prev_verb == Verb::Move && matches!(verb, Verb::Line | Verb::Quad | Verb::Cubic) {
+                first_pt = last_pt2;
+            }
+            prev_verb = verb;
+        }
+    }
+}
+
+/// Convert a usvg path to walker segments in user space.
+pub(crate) fn user_segments(path: &usvg::geom::path::Path) -> Vec<Seg> {
+    path.segments()
+        .map(|seg| match seg {
+            usvg::geom::path::PathSegment::MoveTo(p) => Seg::MoveTo(Pt::from_xy(p.x, p.y)),
+            usvg::geom::path::PathSegment::LineTo(p) => Seg::LineTo(Pt::from_xy(p.x, p.y)),
+            usvg::geom::path::PathSegment::QuadTo(p1, p2) => {
+                Seg::QuadTo(Pt::from_xy(p1.x, p1.y), Pt::from_xy(p2.x, p2.y))
+            }
+            usvg::geom::path::PathSegment::CubicTo(p1, p2, p3) => Seg::CubicTo(
+                Pt::from_xy(p1.x, p1.y),
+                Pt::from_xy(p2.x, p2.y),
+                Pt::from_xy(p3.x, p3.y),
+            ),
+            usvg::geom::path::PathSegment::Close => Seg::Close,
+        })
+        .collect()
+}
+
+/// Dash user-space segments. An invalid dash specification
+/// returns the segments unchanged. `None` is returned when
+/// the dash count limit is exceeded.
+pub(crate) fn dashed_user_segments(
+    segs: &[Seg],
+    dash: Option<(&[f32], f32)>,
+    res_scale: f32,
+) -> Option<Vec<Seg>> {
+    match dash {
+        Some((array, offset)) => match StrokeDash::new(array.to_vec(), offset) {
+            Some(dash) => dash_impl(segs, &dash, res_scale),
+            None => Some(segs.to_vec()),
+        },
+        None => Some(segs.to_vec()),
+    }
+}
+
+/// Hairline coverage factor for a stroke of `width` under
+/// `transform`, following the old backend treat-as-hairline
+/// check. Returns `None` when the stroke is not a hairline.
+pub fn hairline_coverage(transform: usvg::Transform, width: f32, aa: bool) -> Option<f32> {
+    fn fast_len(p: Pt) -> f32 {
+        let mut x = p.x.abs();
+        let mut y = p.y.abs();
+        if x < y {
+            std::mem::swap(&mut x, &mut y);
+        }
+        x + y.half()
+    }
+
+    if width == 0.0 {
+        return Some(1.0);
+    }
+    if !aa {
+        return None;
+    }
+
+    let ts = usvg::Transform::from_row(
+        transform.sx,
+        transform.ky,
+        transform.kx,
+        transform.sy,
+        0.0,
+        0.0,
+    );
+    let mut points = [
+        usvg::Point::from_xy(width, 0.0),
+        usvg::Point::from_xy(0.0, width),
+    ];
+    ts.map_points(&mut points);
+    let len0 = fast_len(Pt::from_xy(points[0].x, points[0].y));
+    let len1 = fast_len(Pt::from_xy(points[1].x, points[1].y));
+
+    if len0 <= 1.0 && len1 <= 1.0 {
+        Some((len0 + len1) * 0.5)
+    } else {
+        None
+    }
+}
+
+/// Walk user-space segments transformed to device space,
+/// emitting antialiased hairline coverage to `blitter`.
+pub fn stroke_hairline(
+    segs: &[Seg],
+    transform: usvg::Transform,
+    cap: usvg::LineCap,
+    clip: usvg::IntRect,
+    blitter: &mut dyn HairBlitter,
+) {
+    let map_pt = |p: Pt| {
+        let mut q = usvg::Point::from_xy(p.x, p.y);
+        transform.map_point(&mut q);
+        Pt::from_xy(q.x, q.y)
+    };
+    let device: Vec<Seg> = segs
+        .iter()
+        .map(|seg| match *seg {
+            Seg::MoveTo(p) => Seg::MoveTo(map_pt(p)),
+            Seg::LineTo(p) => Seg::LineTo(map_pt(p)),
+            Seg::QuadTo(a, b) => Seg::QuadTo(map_pt(a), map_pt(b)),
+            Seg::CubicTo(a, b, c) => Seg::CubicTo(map_pt(a), map_pt(b), map_pt(c)),
+            Seg::Close => Seg::Close,
+        })
+        .collect();
+    hairline_stroke_path_impl(&device, cap, clip, blitter);
 }
 
 #[cfg(test)]

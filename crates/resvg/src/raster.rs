@@ -296,7 +296,7 @@ impl FillSink for LowpSink<'_> {
 /// bytes follow the old backend uniform colour setup:
 /// float premultiply of the straight bytes, scaled by 255 and
 /// truncated after +0.5.
-struct SolidSink<'a> {
+pub(crate) struct SolidSink<'a> {
     data: &'a mut [u8],
     width: u32,
     premult: [u32; 3],
@@ -357,6 +357,90 @@ impl FillSink for SolidSink<'_> {
 fn premultiply_u8(c: u8, a: u8) -> u32 {
     let premult = (f32::from(c) / 255.0) * (f32::from(a) / 255.0);
     (premult * 255.0 + 0.5) as u32
+}
+
+/// Solid premultiplied bytes and alpha for a hairline stroke
+/// with coverage `factor`, following the old backend opacity
+/// scaling: alpha scales by (255 * (factor * 256 as i32)) >> 8
+/// over 255, then premultiply bytes truncate after +0.5.
+pub fn solid_hairline_premult(color: [u8; 4], factor: f32) -> ([u32; 3], u32, bool) {
+    if factor >= 1.0 {
+        return (
+            [
+                premultiply_u8(color[0], color[3]),
+                premultiply_u8(color[1], color[3]),
+                premultiply_u8(color[2], color[3]),
+            ],
+            u32::from(color[3]),
+            color[3] == 255,
+        );
+    }
+    let scale = (factor * 256.0) as i32;
+    let new_alpha = (255 * scale) >> 8;
+    let opacity = new_alpha as f32 / 255.0;
+    let a_float = (f32::from(color[3]) / 255.0) * opacity;
+    let alpha = ((a_float * 255.0 + 0.5) as u32).min(255);
+    let premult =
+        std::array::from_fn(|i| (((f32::from(color[i]) / 255.0) * a_float) * 255.0 + 0.5) as u32);
+    (premult, alpha, alpha == 255)
+}
+
+impl<'a> SolidSink<'a> {
+    pub fn new_hairline(
+        data: &'a mut [u8],
+        width: u32,
+        premult: [u32; 3],
+        alpha: u32,
+        opaque: bool,
+    ) -> Self {
+        SolidSink {
+            data,
+            width,
+            premult,
+            alpha,
+            opaque,
+        }
+    }
+}
+
+impl crate::curve_stroke::HairBlitter for SolidSink<'_> {
+    fn blit_v(&mut self, x: u32, y: u32, height: u32, alpha: u8) {
+        for yy in y..y.saturating_add(height) {
+            self.put(x as i32, yy as i32, u32::from(alpha));
+        }
+    }
+
+    fn blit_anti_h(
+        &mut self,
+        x: u32,
+        y: u32,
+        aa: &mut [u8],
+        runs: &mut [Option<std::num::NonZeroU16>],
+    ) {
+        let mut pos = x;
+        let mut offset = 0usize;
+        let mut i = 0usize;
+        while let Some(count) = runs[i] {
+            let n = u32::from(count.get());
+            let alpha = aa[offset];
+            for dx in 0..n {
+                self.put((pos + dx) as i32, y as i32, u32::from(alpha));
+            }
+            pos += n;
+            offset += n as usize;
+            i += n as usize;
+        }
+    }
+
+    fn blit_anti_h2(&mut self, x: u32, y: u32, alpha0: u8, alpha1: u8) {
+        self.put(x as i32, y as i32, u32::from(alpha0));
+        self.put((x + 1) as i32, y as i32, u32::from(alpha1));
+    }
+
+    fn blit_anti_v2(&mut self, x: u32, y: u32, alpha0: u8, alpha1: u8) {
+        self.put(x as i32, y as i32, u32::from(alpha0));
+        self.put(x as i32, (y + 1) as i32, u32::from(alpha1));
+    }
 }
 
 struct SSeg {
