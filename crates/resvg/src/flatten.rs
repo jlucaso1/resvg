@@ -50,7 +50,7 @@ fn cubic_delta(a: i64, b: i64, c: i64, d: i64) -> i64 {
 }
 
 /// Subdivide one y-monotonic quadratic piece by forward
-/// differences, following tiny-skia QuadraticEdge. Returns scaled
+/// differences, following tiny-skia QuadraticEdge. Appends scaled
 /// points in the piece direction, starting with the first point.
 fn quad_piece(
     p0: (f64, f64),
@@ -58,7 +58,8 @@ fn quad_piece(
     p2: (f64, f64),
     scale: f64,
     shift_aa: i32,
-) -> Vec<(i64, i64)> {
+    out: &mut Vec<(f64, f64)>,
+) {
     let (mut x0, mut y0) = (quantize(p0.0, scale), quantize(p0.1, scale));
     let (x1, y1) = (quantize(p1.0, scale), quantize(p1.1, scale));
     let (mut x2, mut y2) = (quantize(p2.0, scale), quantize(p2.1, scale));
@@ -89,7 +90,9 @@ fn quad_piece(
     let q_last_x = x2 << 10;
     let q_last_y = y2 << 10;
 
-    let mut pts = vec![(x0, y0)];
+    let start = out.len();
+    out.reserve((curve_count + 1) as usize);
+    out.push((x0 as f64 / scale, y0 as f64 / scale));
     let mut count = curve_count;
     loop {
         count -= 1;
@@ -104,19 +107,18 @@ fn quad_piece(
         };
         qx = newx;
         qy = newy;
-        pts.push((qx >> 10, qy >> 10));
+        out.push(((qx >> 10) as f64 / scale, (qy >> 10) as f64 / scale));
         if count == 0 {
             break;
         }
     }
     if swapped {
-        pts.reverse();
+        out[start..].reverse();
     }
-    pts
 }
 
 /// Subdivide one y-monotonic cubic piece by forward differences,
-/// following tiny-skia CubicEdge. Returns scaled points in the
+/// following tiny-skia CubicEdge. Appends scaled points in the
 /// piece direction, starting with the first point.
 fn cubic_piece(
     p0: (f64, f64),
@@ -124,7 +126,8 @@ fn cubic_piece(
     p2: (f64, f64),
     p3: (f64, f64),
     scale: f64,
-) -> Vec<(i64, i64)> {
+    out: &mut Vec<(f64, f64)>,
+) {
     let (mut x0, mut y0) = (quantize(p0.0, scale), quantize(p0.1, scale));
     let (mut x1, mut y1) = (quantize(p1.0, scale), quantize(p1.1, scale));
     let (mut x2, mut y2) = (quantize(p2.0, scale), quantize(p2.1, scale));
@@ -171,7 +174,9 @@ fn cubic_piece(
     let c_last_x = x3 << 10;
     let c_last_y = y3 << 10;
 
-    let mut pts = vec![(x0, y0)];
+    let start = out.len();
+    out.reserve((total + 1) as usize);
+    out.push((x0 as f64 / scale, y0 as f64 / scale));
     let mut count = -total;
     loop {
         count += 1;
@@ -189,15 +194,14 @@ fn cubic_piece(
         let newy = newy.max(cy);
         cx = newx;
         cy = newy;
-        pts.push((cx >> 10, cy >> 10));
+        out.push(((cx >> 10) as f64 / scale, (cy >> 10) as f64 / scale));
         if count == 0 {
             break;
         }
     }
     if swapped {
-        pts.reverse();
+        out[start..].reverse();
     }
-    pts
 }
 
 // Curve chopping and clipping to the target bounds, following
@@ -1485,16 +1489,11 @@ pub fn flatten_path_tiny(
         ts.f as f32,
     );
     let map = |p: usvg::Point| -> Fp { (p.x * sx + p.y * kx + tx, p.x * ky + p.y * sy + ty) };
-    let to_f64 = |pts: &[(i64, i64)]| -> Vec<(f64, f64)> {
-        pts.iter()
-            .map(|&(x, y)| (x as f64 / scale, y as f64 / scale))
-            .collect()
-    };
     let fp64 = |p: Fp| (f64::from(p.0), f64::from(p.1));
 
     // Collect contour segments with the closing line of each
     // contour, as the old backend edge iterator did.
-    let mut pieces: Vec<Piece> = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::with_capacity(path.len() + 1);
     let mut start = (0.0, 0.0);
     let mut pos = (0.0, 0.0);
     let mut has = false;
@@ -1579,7 +1578,7 @@ pub fn flatten_path_tiny(
         minx.floor() >= 0.0 && miny.floor() >= 0.0 && maxx.ceil() <= clip.r && maxy.ceil() <= clip.b
     };
 
-    let mut out: Vec<Subpath> = Vec::new();
+    let mut out: Vec<Subpath> = Vec::with_capacity(pieces.len());
     let emit_line = |out: &mut Vec<Subpath>, a: Fp, b: Fp| {
         out.push(Subpath {
             points: vec![fp64(a), fp64(b)],
@@ -1587,26 +1586,32 @@ pub fn flatten_path_tiny(
         });
     };
     let emit_quad = |out: &mut Vec<Subpath>, q: [Fp; 3]| {
+        let mut points = Vec::new();
+        quad_piece(
+            fp64(q[0]),
+            fp64(q[1]),
+            fp64(q[2]),
+            scale,
+            shift_aa,
+            &mut points,
+        );
         out.push(Subpath {
-            points: to_f64(&quad_piece(
-                fp64(q[0]),
-                fp64(q[1]),
-                fp64(q[2]),
-                scale,
-                shift_aa,
-            )),
+            points,
             closed: false,
         });
     };
     let emit_cubic = |out: &mut Vec<Subpath>, c: [Fp; 4]| {
+        let mut points = Vec::new();
+        cubic_piece(
+            fp64(c[0]),
+            fp64(c[1]),
+            fp64(c[2]),
+            fp64(c[3]),
+            scale,
+            &mut points,
+        );
         out.push(Subpath {
-            points: to_f64(&cubic_piece(
-                fp64(c[0]),
-                fp64(c[1]),
-                fp64(c[2]),
-                fp64(c[3]),
-                scale,
-            )),
+            points,
             closed: false,
         });
     };
