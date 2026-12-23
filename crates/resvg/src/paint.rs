@@ -90,6 +90,14 @@ impl Tile {
                 }
             }
         }
+        // Clamp0 then ClampA, as the old backend pipeline applies
+        // after bicubic sampling.
+        for c in 0..4 {
+            acc[c] = acc[c].max(0.0);
+        }
+        for c in 0..3 {
+            acc[c] = acc[c].min(acc[3]);
+        }
         acc
     }
 }
@@ -713,12 +721,12 @@ fn sample_tile(tile: &Tile, x: f64, y: f64, wrap: bool, sampling: Sampling) -> [
 
 /// True when the linear part of `inv` is the identity, meaning
 /// device pixels map to source pixels by translation only. The
-/// old backend forced nearest filtering in that case.
+/// old backend forced nearest filtering in that case, checking
+/// the f32 inverse transform for exact identity of the linear
+/// part. The f64 inverse here can land a rounding step away
+/// from exact 1.0 or 0.0, so compare after casting to f32.
 pub fn is_translation_only(inv: Affine) -> bool {
-    (inv.a - 1.0).abs() < 1e-6
-        && (inv.d - 1.0).abs() < 1e-6
-        && inv.b.abs() < 1e-6
-        && inv.c.abs() < 1e-6
+    inv.a as f32 == 1.0 && inv.d as f32 == 1.0 && inv.b as f32 == 0.0 && inv.c as f32 == 0.0
 }
 
 /// Adapter so emission goes through the risco generic paint trait.
