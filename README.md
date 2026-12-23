@@ -21,6 +21,13 @@ Raw measurement files live in `bench/results/`.
 - Group opacity, blend modes, clip paths and masks composite as passes over
   risco surfaces. Filters run through filtra on layer buffers, with filter
   content rendered through the same risco path.
+- Curve strokes use a device-space curve stroker and contour
+  measure dasher in `crates/resvg/src/curve_stroke.rs`. Solid
+  hairline strokes use an antialiased hairline walker.
+- Solid and pad gradient fills use the low-precision u16
+  pipeline arithmetic of the old backend. Patterns, images
+  and the remaining gradients sample in premultiplied float
+  and blend with one store rounding.
 
 ## Implementation notes
 
@@ -54,18 +61,20 @@ Run `resvg --help` for all options.
 
 Known gaps:
 
-- Curved stroke outlines differ from tiny-skia. The fork strokes flattened
-  polylines, while tiny-skia strokes the curves and fills the outline
-  curves. Semi-transparent gradient pixels can also differ by one
-  premultiplied step. The visual suite numbers below record the remaining
-  differences instead of hiding them.
+- One context-fill pattern test still misaligns on transformed
+  clones in `use`. Filter groups under complex transforms differ
+  along their edges. Several marker, linejoin and nested-svg
+  tests differ by one coverage step on a handful of edge pixels.
+  The remaining 71 strict failures are recorded in
+  `crates/resvg/tests/integration/known-diffs.txt`.
 - Pattern and image fills no longer emit per-pixel quads. On the
   gradient-filter corpus file the fork peak RSS fell from 109,604 KiB to
   33,740 KiB. See the sampled fill subsection under the comparison table
   for the paired measurement.
-- Blending with Hue, Saturation, Color, Luminosity or PlusLighter uses
-  local W3C compositing over the layer. Risco batch blend modes cover the
-  separable modes only.
+- Blending runs in premultiplied f32 following the old backend
+  formulas. Color-dodge and color-burn keep straight-space
+  formulas because their premultiplied forms use an approximate
+  reciprocal.
 - Masked pixels at very low alpha can differ by one premultiplied step.
   The suite compares after demultiplication, so a one-step premultiplied
   difference can look large in straight channels.
@@ -83,14 +92,18 @@ rustc 1.100.1 stable. The fork binary for the corpus run is commit
 `13e4834a` built with rustc 1.102.0-nightly from the pinned toolchain.
 The bench harness takes an exclusive flock on `/tmp/opencode/bench.lock`
 when that directory exists, because no `t3-lock` binary was on PATH and no
-lock tool was in the agent tool catalog on 2026-12-23.
+lock tool was in the agent tool catalog on 2026-12-23. The same held for
+the fidelity round that produced the 1788 number below. Heavy test runs
+used flock on a workspace lock file. No new timing or memory numbers
+were measured in that round, so the timing and size rows below remain
+the earlier measurements at their named commits.
 
 | Measure | Upstream | This fork |
 |---|---|---|
 | Binary size, stripped | 3,937,992 bytes at `d08bae06` | 4,069,032 bytes at `13e4834a` |
 | Median wall time, corpus total | 1218.6 ms | 2562.7 ms |
 | Peak RSS, highest value over the corpus | 30,292 KiB | 52,300 KiB at `21c1317e` |
-| Visual suite passes, cargo run | 1859 passed, 0 failed | 1388 passed, 471 failed strict |
+| Visual suite passes, cargo run | 1859 passed, 0 failed | 1788 passed, 71 failed strict at `416f5156` |
 
 The wall time row sums the per-file medians in
 `bench/results/2026-12-23-risco-ab/summary.md`.
@@ -104,7 +117,8 @@ test not on the list must match within the same threshold.
 The fork peak RSS cell was re-measured at commit `21c1317e`, after the
 sampled pattern and image fill change described below. The highest value
 over the corpus then comes from `large-illustration.svg` at 52,300 KiB.
-The other fork cells in this table stay at `13e4834a`.
+The visual suite cell was measured at `416f5156`. The other fork cells
+in this table stay at `13e4834a`.
 
 The upstream figures above come from the A/A calibration runs in
 `bench/results/2026-12-23-aa-calibration/`.
@@ -212,40 +226,60 @@ RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 RESVG_DIFFSTAT=1 RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 ```
 
-Strict result at the current head is 1388 passed and 471 failed out of
+Strict result at commit `416f5156` is 1788 passed and 71 failed out of
 1859 tests. The counts came from a full strict run on 2026-12-23 with the
-command above. No `t3-lock` binary was on PATH, so the run was unlocked.
-The counts are deterministic test outcomes and do not depend on timing.
-Per category, strict pass counts are:
+command above. No `t3-lock` binary was on PATH, so heavy runs used
+flock on a workspace lock file instead of the lock tool. The counts are
+deterministic test outcomes and do not depend on timing. The starting
+head of the round was `e6c31e4b` at 1388 passed and 471 failed. The
+recorded baseline before the earlier fidelity work was 770 passed at
+`feb931ab`.
 
-| category | passed | failed | total |
-|---|---|---|---|
-| filters | 365 | 53 | 418 |
-| masking | 84 | 28 | 112 |
-| paint-servers | 128 | 43 | 171 |
-| painting | 201 | 125 | 326 |
-| shapes | 103 | 30 | 133 |
-| structure | 204 | 64 | 268 |
-| text | 294 | 122 | 416 |
+Per category, strict pass counts at the starting head and at
+`416f5156` are:
 
-The remaining 15 tests live in the extra test file. Nine of them pass strict.
-Among the 471 failing tests, the mean of the per-test mean channel
-differences is 0.260 and the median is 0.066. In 425 failing tests the
-mean difference is at most 0.5. In 459 it is at most 2. Masking has the
-largest mean differences, at 1.267. Text has the smallest, at 0.071.
+| category | start passed | start failed | now passed | now failed | total |
+|---|---|---|---|---|---|
+| filters | 365 | 53 | 404 | 14 | 418 |
+| masking | 84 | 28 | 110 | 2 | 112 |
+| paint-servers | 128 | 43 | 165 | 6 | 171 |
+| painting | 201 | 125 | 303 | 23 | 326 |
+| shapes | 103 | 30 | 130 | 3 | 133 |
+| structure | 204 | 64 | 250 | 18 | 268 |
+| text | 294 | 122 | 411 | 5 | 416 |
+| extra | 9 | 6 | 15 | 0 | 15 |
 
-The fidelity work raised the strict pass count from 770 at `feb931ab` to
-1388 at the current head in these commits. Supersampled coverage matching the
+By the categories worked on in this round, textPath failures went
+from 41 to 1, structure image failures from 32 to 4, masking
+failures from 28 to 2, and tests with marker in the name from
+37 to 12.
+
+Among the 71 failing tests, the mean of the per-test mean channel
+differences is 0.102 and the median is 0.011. In 68 failing tests the
+mean difference is at most 0.5. In 70 it is at most 2. Filters have
+the largest mean differences, at 0.264. Text has the smallest, at
+0.003.
+
+The earlier fidelity work raised the strict pass count from 770 at
+`feb931ab` to 1388 at `e6c31e4b`. Supersampled coverage matching the
 tiny-skia scan converter took the count to 914. Per-pixel sampling for
 nonlinear gradients took it to 942, and centre sampling for those
 gradients took it to 1001. Exact area coverage for hairline strokes took
 it to 1009. Tiny-skia curve subdivision for fills took it to 1364.
-Centre sampling for linear gradients took it to 1388. A miter-clip join
-fix left the count at 1388 and reduced the diff pixels in the miter-clip
-test from 504 to 420. The supersampling commit gained 159 tests and lost
-15. Eight of the losses were hairline crosshair strokes and a later
-commit recovered them. The other losses were pattern tests with
-objectBoundingBox units, each differing in 8 pixels by at most 2 steps.
+Centre sampling for linear gradients took it to 1388.
+
+This round raised the count from 1388 to 1788. Premultiplied float
+sampling for patterns and images with low-precision gradient
+arithmetic took it to 1462. Div255 mask scaling and premultiplied
+f32 compositing took it to 1473. The curve stroker took it to
+1536. F32 fill mapping took it to 1553. Solid low-precision fills
+took it to 1712. The contour measure dasher took it to 1731. The
+antialiased hairline walker took it to
+1777. The non-antialiased walk and crisp curve subdivision took it
+to 1784. Premultiplied f32 blending took it to 1788. No step in this
+round lost a previously passing test on net. Two tests gained a
+one-pixel difference from the solid fill change and later passed
+again under the hairline walker.
 
 One small example from the earlier fork at commit `13e4834a`. A 300 by
 300 SVG with a rectangle, a circle, a translucent triangle and a stroked
