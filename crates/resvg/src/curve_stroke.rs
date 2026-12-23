@@ -1,3 +1,6 @@
+// Copyright 2026 the Resvg Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 // Curve stroking following the Skia stroke algorithm (SkStroke)
 // as implemented by the tiny-skia-path stroker, reimplemented
 // against fork-owned point types. The previous backend stroked
