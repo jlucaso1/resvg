@@ -225,12 +225,12 @@ fn build_paint(
     match paint {
         usvg::Paint::Color(c) => Some(Paint::Solid([c.red, c.green, c.blue, opacity.to_u8()])),
         usvg::Paint::LinearGradient(lg) => {
-            let stops = gradient_stops(lg, opacity);
+            let (stops, linear_rgb) = gradient_stops(lg, opacity);
             let inv = device_to_gradient_inv(transform, lg.transform())?;
             Some(Paint::Linear {
                 stops,
                 spread: spread_of(lg.spread_method()),
-                linear_rgb: lg.color_interpolation() == usvg::ColorInterpolation::LinearRGB,
+                linear_rgb,
                 inv,
                 x1: f64::from(lg.x1()),
                 y1: f64::from(lg.y1()),
@@ -239,12 +239,12 @@ fn build_paint(
             })
         }
         usvg::Paint::RadialGradient(rg) => {
-            let stops = gradient_stops(rg, opacity);
+            let (stops, linear_rgb) = gradient_stops(rg, opacity);
             let inv = device_to_gradient_inv(transform, rg.transform())?;
             Some(Paint::Radial {
                 stops,
                 spread: spread_of(rg.spread_method()),
-                linear_rgb: rg.color_interpolation() == usvg::ColorInterpolation::LinearRGB,
+                linear_rgb,
                 inv,
                 cx: f64::from(rg.cx()),
                 cy: f64::from(rg.cy()),
@@ -271,8 +271,8 @@ fn build_paint(
     }
 }
 
-fn gradient_stops(gradient: &usvg::BaseGradient, opacity: usvg::Opacity) -> Vec<Stop> {
-    gradient
+fn gradient_stops(gradient: &usvg::BaseGradient, opacity: usvg::Opacity) -> (Vec<Stop>, bool) {
+    let stops: Vec<Stop> = gradient
         .stops()
         .iter()
         .map(|stop| {
@@ -280,10 +280,98 @@ fn gradient_stops(gradient: &usvg::BaseGradient, opacity: usvg::Opacity) -> Vec<
             let c = stop.color();
             Stop {
                 offset: f64::from(stop.offset().get()),
-                color: [c.red, c.green, c.blue, alpha.to_u8()],
+                color: [
+                    f64::from(c.red),
+                    f64::from(c.green),
+                    f64::from(c.blue),
+                    f64::from(alpha.to_u8()),
+                ],
             }
         })
-        .collect()
+        .collect();
+    if gradient.color_interpolation() == usvg::ColorInterpolation::LinearRGB && stops.len() > 1 {
+        // The old backend approximated linear-light interpolation
+        // by splitting stops until straight interpolation matched
+        // it within half a byte step, then interpolated the split
+        // stops in sRGB. Replicate the split so the sampled
+        // colours follow the same approximation.
+        (split_linear_rgb_stops(&stops), false)
+    } else {
+        let linear_rgb = gradient.color_interpolation() == usvg::ColorInterpolation::LinearRGB;
+        (stops, linear_rgb)
+    }
+}
+
+fn split_linear_rgb_stops(stops: &[Stop]) -> Vec<Stop> {
+    const MAX_DEPTH: u8 = 8;
+    const TOLERANCE: f32 = 0.5 / 255.0;
+
+    type Rgba = [f32; 4];
+
+    fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+    }
+
+    fn to_linear(c: Rgba) -> Rgba {
+        let f = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        [f(c[0]), f(c[1]), f(c[2]), c[3]]
+    }
+
+    fn to_srgb(c: Rgba) -> Rgba {
+        let f = |v: f32| {
+            if v <= 0.0031308 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        [f(c[0]), f(c[1]), f(c[2]), c[3]]
+    }
+
+    fn to_f64_255(c: Rgba) -> [f64; 4] {
+        std::array::from_fn(|i| f64::from(c[i].clamp(0.0, 1.0) * 255.0))
+    }
+
+    fn split(out: &mut Vec<Stop>, pos_a: f32, pos_b: f32, c0: Rgba, c1: Rgba, depth: u8) {
+        let t = 0.5;
+        let exact = to_srgb(mix(to_linear(c0), to_linear(c1), t));
+        let approx = mix(c0, c1, 0.5);
+        let close = (0..3).all(|i| (exact[i] - approx[i]).abs() <= TOLERANCE);
+        if close || depth >= MAX_DEPTH {
+            return;
+        }
+        let mid = pos_a + (pos_b - pos_a) * t;
+        split(out, pos_a, mid, c0, exact, depth + 1);
+        out.push(Stop {
+            offset: f64::from(mid),
+            color: to_f64_255(exact),
+        });
+        split(out, mid, pos_b, exact, c1, depth + 1);
+    }
+
+    let to_f = |s: &Stop| std::array::from_fn(|i| s.color[i] as f32 / 255.0);
+    let mut out = vec![stops[0]];
+    for pair in stops.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.offset < b.offset {
+            split(
+                &mut out,
+                a.offset as f32,
+                b.offset as f32,
+                to_f(&a),
+                to_f(&b),
+                0,
+            );
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// Inverse map from device points to gradient user space:

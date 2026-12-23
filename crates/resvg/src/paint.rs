@@ -143,7 +143,7 @@ impl Spread {
 #[derive(Clone, Copy)]
 pub struct Stop {
     pub offset: f64,
-    pub color: [u8; 4],
+    pub color: [f64; 4],
 }
 
 fn srgb_to_linear(c: f64) -> f64 {
@@ -162,25 +162,25 @@ fn linear_to_srgb(c: f64) -> f64 {
     }
 }
 
-fn mix_stops_float(a: [u8; 4], b: [u8; 4], t: f64, linear_rgb: bool) -> [f64; 4] {
+fn mix_stops_float(a: [f64; 4], b: [f64; 4], t: f64, linear_rgb: bool) -> [f64; 4] {
     let t = t.clamp(0.0, 1.0);
     if linear_rgb {
         std::array::from_fn(|i| {
             if i == 3 {
-                f64::from(a[3]) + (f64::from(b[3]) - f64::from(a[3])) * t
+                a[3] + (b[3] - a[3]) * t
             } else {
-                let ca = srgb_to_linear(f64::from(a[i]) / 255.0);
-                let cb = srgb_to_linear(f64::from(b[i]) / 255.0);
+                let ca = srgb_to_linear(a[i] / 255.0);
+                let cb = srgb_to_linear(b[i] / 255.0);
                 linear_to_srgb(ca + (cb - ca) * t) * 255.0
             }
         })
     } else {
-        std::array::from_fn(|i| f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t)
+        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
     }
 }
 
 fn ramp_float(stops: &[Stop], t: f64, spread: Spread, linear_rgb: bool) -> [f64; 4] {
-    let to_f = |c: [u8; 4]| std::array::from_fn(|i| f64::from(c[i]));
+    let to_f = |c: [f64; 4]| c;
     if stops.is_empty() {
         return [0.0; 4];
     }
@@ -499,7 +499,9 @@ impl Paint {
                 let (ax, ay) = (x2 - x1, y2 - y1);
                 let denom = ax * ax + ay * ay;
                 if denom == 0.0 {
-                    return stops.last().map_or([0; 4], |s| s.color);
+                    return stops.last().map_or([0; 4], |s| {
+                        std::array::from_fn(|i| s.color[i].round().clamp(0.0, 255.0) as u8)
+                    });
                 }
                 let t = ((gx - x1) * ax + (gy - y1) * ay) / denom;
                 ramp(stops, t, *spread, *linear_rgb)
@@ -563,12 +565,7 @@ impl Paint {
                 let denom = ax * ax + ay * ay;
                 if denom == 0.0 {
                     return stops.last().map_or([0.0; 4], |s| {
-                        [
-                            f64::from(s.color[0]),
-                            f64::from(s.color[1]),
-                            f64::from(s.color[2]),
-                            f64::from(s.color[3]),
-                        ]
+                        [s.color[0], s.color[1], s.color[2], s.color[3]]
                     });
                 }
                 let t = ((gx - x1) * ax + (gy - y1) * ay) / denom;
@@ -619,7 +616,7 @@ impl Paint {
     pub fn is_opaque_gradient(&self) -> bool {
         match self {
             Paint::Linear { stops, .. } | Paint::Radial { stops, .. } => {
-                stops.iter().all(|s| s.color[3] == 255)
+                stops.iter().all(|s| s.color[3] == 255.0)
             }
             _ => false,
         }
@@ -655,12 +652,7 @@ impl Paint {
                 let denom = ax * ax + ay * ay;
                 if denom == 0.0 {
                     let c = stops.last().map_or([0.0; 4], |s| {
-                        [
-                            f64::from(s.color[0]),
-                            f64::from(s.color[1]),
-                            f64::from(s.color[2]),
-                            f64::from(s.color[3]),
-                        ]
+                        [s.color[0], s.color[1], s.color[2], s.color[3]]
                     });
                     let a = c[3] / 255.0;
                     return [c[0] * a, c[1] * a, c[2] * a, c[3]];
