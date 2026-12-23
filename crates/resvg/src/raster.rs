@@ -898,11 +898,169 @@ impl FillSink for CoverageSink {
     }
 }
 
+fn pin_unsorted_f32(value: f32, limit0: f32, limit1: f32) -> f32 {
+    let (lo, hi) = if limit0 <= limit1 {
+        (limit0, limit1)
+    } else {
+        (limit1, limit0)
+    };
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+fn sect_with_horizontal(src: [(f32, f32); 2], y: f32) -> f32 {
+    let dy = src[1].1 - src[0].1;
+    if dy.abs() <= 1.0 / 4096.0 {
+        (src[0].0 + src[1].0) * 0.5
+    } else {
+        let (x0, y0) = (f64::from(src[0].0), f64::from(src[0].1));
+        let (x1, y1) = (f64::from(src[1].0), f64::from(src[1].1));
+        let result = x0 + (f64::from(y) - y0) * (x1 - x0) / (y1 - y0);
+        pin_unsorted_f32(result as f32, src[0].0, src[1].0)
+    }
+}
+
+fn sect_with_vertical(src: [(f32, f32); 2], x: f32) -> f32 {
+    let dx = src[1].0 - src[0].0;
+    if dx.abs() <= 1.0 / 4096.0 {
+        (src[0].1 + src[1].1) * 0.5
+    } else {
+        let (x0, y0) = (f64::from(src[0].0), f64::from(src[0].1));
+        let (x1, y1) = (f64::from(src[1].0), f64::from(src[1].1));
+        (y0 + (f64::from(x) - x0) * (y1 - y0) / (x1 - x0)) as f32
+    }
+}
+
+/// Clip one segment against the target rect like the old
+/// backend line clipper: chop in Y first (in f64, pinned to the
+/// segment range, cast back to f32), then turn the parts past
+/// the left or right edge into vertical segments on that edge.
+/// Segments wholly past an edge collapse onto the edge itself.
+fn clip_segment(src: [(f32, f32); 2], clip: (f32, f32, f32, f32), out: &mut Vec<Subpath>) {
+    let (left, top, right, bottom) = clip;
+    let (i0, i1) = if src[0].1 < src[1].1 { (0, 1) } else { (1, 0) };
+    if src[i1].1 <= top || src[i0].1 >= bottom {
+        return;
+    }
+    let mut tmp = src;
+    if src[i0].1 < top {
+        tmp[i0] = (sect_with_horizontal(src, top), top);
+    }
+    if tmp[i1].1 > bottom {
+        tmp[i1] = (sect_with_horizontal(src, bottom), bottom);
+    }
+    let (j0, j1, mut reverse) = if src[0].0 < src[1].0 {
+        (0, 1, false)
+    } else {
+        (1, 0, true)
+    };
+    let result: Vec<(f32, f32)> = if tmp[j1].0 <= left {
+        tmp[0].0 = left;
+        tmp[1].0 = left;
+        reverse = false;
+        tmp.to_vec()
+    } else if tmp[j0].0 >= right {
+        tmp[0].0 = right;
+        tmp[1].0 = right;
+        reverse = false;
+        tmp.to_vec()
+    } else {
+        let mut res = Vec::with_capacity(4);
+        if tmp[j0].0 < left {
+            res.push((left, tmp[j0].1));
+            let y = pin_unsorted_f32(sect_with_vertical(tmp, left), tmp[0].1, tmp[1].1);
+            res.push((left, y));
+        } else {
+            res.push(tmp[j0]);
+        }
+        if tmp[j1].0 > right {
+            let y = pin_unsorted_f32(sect_with_vertical(tmp, right), tmp[0].1, tmp[1].1);
+            res.push((right, y));
+            res.push((right, tmp[j1].1));
+        } else {
+            res.push(tmp[j1]);
+        }
+        res
+    };
+    let pts: Vec<(f32, f32)> = if reverse {
+        result.iter().rev().copied().collect()
+    } else {
+        result
+    };
+    for pair in pts.windows(2) {
+        out.push(Subpath {
+            points: vec![
+                (f64::from(pair[0].0), f64::from(pair[0].1)),
+                (f64::from(pair[1].0), f64::from(pair[1].1)),
+            ],
+            closed: false,
+        });
+    }
+}
+
 /// Supersampled coverage alpha map over the polygons' device
 /// bounding box, returned with its origin. Used for
 /// antialiased layer boundary coverage when compositing a
-/// transformed layer.
+/// transformed layer. When the polygons extend past the target,
+/// their segments are clipped to the target rect first, as the
+/// old backend clipped edges before building them. The fixed
+/// point slope of a clipped segment differs from the slope of
+/// the original segment by enough to move some edge pixels by
+/// one supersample step, so spans must not just be clamped.
 pub(crate) fn coverage_map(polys: &[Subpath], width: u32, height: u32) -> (Vec<u8>, u32, i32, i32) {
+    let mut bounds = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for sub in polys {
+        for p in &sub.points {
+            bounds.0 = bounds.0.min(p.0);
+            bounds.1 = bounds.1.min(p.1);
+            bounds.2 = bounds.2.max(p.0);
+            bounds.3 = bounds.3.max(p.1);
+        }
+    }
+    if !bounds.0.is_finite() {
+        return (Vec::new(), 0, 0, 0);
+    }
+    let contained = bounds.0 >= 0.0
+        && bounds.1 >= 0.0
+        && bounds.2 <= f64::from(width)
+        && bounds.3 <= f64::from(height);
+    let clipped: Vec<Subpath> = if contained {
+        Vec::new()
+    } else {
+        let clip = (0.0f32, 0.0f32, width as f32, height as f32);
+        let mut out = Vec::new();
+        for sub in polys {
+            let pts = &sub.points;
+            if pts.len() < 2 {
+                continue;
+            }
+            let seg_count = if sub.closed { pts.len() } else { pts.len() - 1 };
+            for i in 0..seg_count {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+                    continue;
+                }
+                clip_segment(
+                    [(a.0 as f32, a.1 as f32), (b.0 as f32, b.1 as f32)],
+                    clip,
+                    &mut out,
+                );
+            }
+        }
+        out
+    };
+    let polys: &[Subpath] = if contained { polys } else { &clipped };
     let (mut minx, mut miny) = (f64::INFINITY, f64::INFINITY);
     let (mut maxx, mut maxy) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for sub in polys {
