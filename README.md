@@ -61,11 +61,12 @@ Run `resvg --help` for all options.
 
 Known gaps:
 
-- One context-fill pattern test still misaligns on transformed
-  clones in `use`. Filter groups under complex transforms differ
-  along their edges. Several marker, linejoin and nested-svg
-  tests differ by one coverage step on a handful of edge pixels.
-  The remaining 71 strict failures are recorded in
+- One context-fill pattern test still differs along pattern cell
+  borders on clones in `use` whose device-to-tile map is the
+  identity. The remaining filter tests differ by one coverage
+  step on their edges. Several marker, linejoin and nested-svg
+  tests differ by a few coverage steps along curve edges. The
+  remaining 61 strict failures are recorded in
   `crates/resvg/tests/integration/known-diffs.txt`.
 - Pattern and image fills no longer emit per-pixel quads. On the
   gradient-filter corpus file the fork peak RSS fell from 109,604 KiB to
@@ -93,9 +94,9 @@ rustc 1.100.1 stable. The fork binary for the corpus run is commit
 The bench harness takes an exclusive flock on `/tmp/opencode/bench.lock`
 when that directory exists, because no `t3-lock` binary was on PATH and no
 lock tool was in the agent tool catalog on 2026-12-23. The same held for
-the fidelity round that produced the 1788 number below. Heavy test runs
-used flock on a workspace lock file. No new timing or memory numbers
-were measured in that round, so the timing and size rows below remain
+the fidelity rounds that produced the 1788 and 1798 numbers below. Heavy
+test runs used flock on that lock file. No new timing or memory numbers
+were measured in those rounds, so the timing and size rows below remain
 the earlier measurements at their named commits.
 
 | Measure | Upstream | This fork |
@@ -103,7 +104,7 @@ the earlier measurements at their named commits.
 | Binary size, stripped | 3,937,992 bytes at `d08bae06` | 4,069,032 bytes at `13e4834a` |
 | Median wall time, corpus total | 1218.6 ms | 2562.7 ms |
 | Peak RSS, highest value over the corpus | 30,292 KiB | 52,300 KiB at `21c1317e` |
-| Visual suite passes, cargo run | 1859 passed, 0 failed | 1788 passed, 71 failed strict at `416f5156` |
+| Visual suite passes, cargo run | 1859 passed, 0 failed | 1798 passed, 61 failed strict at `f3bdf092` |
 
 The wall time row sums the per-file medians in
 `bench/results/2026-12-23-risco-ab/summary.md`.
@@ -117,8 +118,8 @@ test not on the list must match within the same threshold.
 The fork peak RSS cell was re-measured at commit `21c1317e`, after the
 sampled pattern and image fill change described below. The highest value
 over the corpus then comes from `large-illustration.svg` at 52,300 KiB.
-The visual suite cell was measured at `416f5156`. The other fork cells
-in this table stay at `13e4834a`.
+The visual suite cell was measured at `f3bdf092`, the head before this
+README change. The other fork cells in this table stay at `13e4834a`.
 
 The upstream figures above come from the A/A calibration runs in
 `bench/results/2026-12-23-aa-calibration/`.
@@ -226,39 +227,42 @@ RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 RESVG_DIFFSTAT=1 RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 ```
 
-Strict result at commit `416f5156` is 1788 passed and 71 failed out of
+Strict result at commit `f3bdf092` is 1798 passed and 61 failed out of
 1859 tests. The counts came from a full strict run on 2026-12-23 with the
 command above. No `t3-lock` binary was on PATH, so heavy runs used
-flock on a workspace lock file instead of the lock tool. The counts are
+flock on `/tmp/opencode/bench.lock` instead of the lock tool. The counts are
 deterministic test outcomes and do not depend on timing. The starting
-head of the round was `e6c31e4b` at 1388 passed and 471 failed. The
-recorded baseline before the earlier fidelity work was 770 passed at
-`feb931ab`.
+head of this round was `dea44546` at 1788 passed and 71 failed. The
+recorded baselines before the earlier fidelity work were 1388 passed at
+`e6c31e4b` and 770 passed at `feb931ab`.
 
 Per category, strict pass counts at the starting head and at
-`416f5156` are:
+`f3bdf092` are:
 
 | category | start passed | start failed | now passed | now failed | total |
 |---|---|---|---|---|---|
-| filters | 365 | 53 | 404 | 14 | 418 |
-| masking | 84 | 28 | 110 | 2 | 112 |
-| paint-servers | 128 | 43 | 165 | 6 | 171 |
-| painting | 201 | 125 | 303 | 23 | 326 |
-| shapes | 103 | 30 | 130 | 3 | 133 |
-| structure | 204 | 64 | 250 | 18 | 268 |
-| text | 294 | 122 | 411 | 5 | 416 |
-| extra | 9 | 6 | 15 | 0 | 15 |
+| filters | 404 | 14 | 411 | 7 | 418 |
+| masking | 110 | 2 | 110 | 2 | 112 |
+| paint-servers | 165 | 6 | 167 | 4 | 171 |
+| painting | 303 | 23 | 303 | 23 | 326 |
+| shapes | 130 | 3 | 130 | 3 | 133 |
+| structure | 250 | 18 | 251 | 17 | 268 |
+| text | 411 | 5 | 411 | 5 | 416 |
+| extra | 15 | 0 | 15 | 0 | 15 |
 
-By the categories worked on in this round, textPath failures went
-from 41 to 1, structure image failures from 32 to 4, masking
-failures from 28 to 2, and tests with marker in the name from
-37 to 12.
+By the categories worked on in this round, filter failures went
+from 14 to 7, paint-servers failures from 6 to 4, and structure
+failures from 18 to 17. In painting, the two context-fill pattern
+tests with transforms on `use` dropped from 1458 and 1403 differing
+pixels to 1 and 3. The context-fill pattern test without a transform
+on `use` dropped from 3098 differing pixels to 395.
 
-Among the 71 failing tests, the mean of the per-test mean channel
-differences is 0.102 and the median is 0.011. In 68 failing tests the
-mean difference is at most 0.5. In 70 it is at most 2. Filters have
-the largest mean differences, at 0.264. Text has the smallest, at
-0.003.
+Among the 61 failing tests, the mean of the per-test mean channel
+differences is 0.022 and the median is 0.005. In every failing test
+the mean difference is at most 0.5. Paint-servers have the largest
+mean differences, at 0.055. Filters and text have the smallest, at
+0.003. The total count of differing pixels over the failing tests
+fell from 15945 at the starting head to 2127.
 
 The earlier fidelity work raised the strict pass count from 770 at
 `feb931ab` to 1388 at `e6c31e4b`. Supersampled coverage matching the
@@ -268,7 +272,7 @@ gradients took it to 1001. Exact area coverage for hairline strokes took
 it to 1009. Tiny-skia curve subdivision for fills took it to 1364.
 Centre sampling for linear gradients took it to 1388.
 
-This round raised the count from 1388 to 1788. Premultiplied float
+The previous round raised the count from 1388 to 1788. Premultiplied float
 sampling for patterns and images with low-precision gradient
 arithmetic took it to 1462. Div255 mask scaling and premultiplied
 f32 compositing took it to 1473. The curve stroker took it to
@@ -276,10 +280,30 @@ f32 compositing took it to 1473. The curve stroker took it to
 took it to 1712. The contour measure dasher took it to 1731. The
 antialiased hairline walker took it to
 1777. The non-antialiased walk and crisp curve subdivision took it
-to 1784. Premultiplied f32 blending took it to 1788. No step in this
+to 1784. Premultiplied f32 blending took it to 1788. No step in that
 round lost a previously passing test on net. Two tests gained a
 one-pixel difference from the solid fill change and later passed
 again under the hairline walker.
+
+This round raised the count from 1788 to 1798. Checking the pattern
+nearest downgrade on the f32 shader transform and clamping bicubic
+alpha took it to 1790, and also fixed one raster image test. Pad
+clamping of transformed filter layer samples took it to 1797.
+Splitting linearRGB gradient stops like the old backend, with stop
+colours kept in float, took it to 1798. No step in this round lost a
+previously passing test. Each full strict run was compared against
+the starting head, and no category gained a failing test.
+
+The remaining failures cluster on curve edges. Nested svg, `use`
+clones of svg elements, markers and line joins differ by a few
+supersampling coverage steps along curve edges. The one remaining
+context-fill pattern test differs along pattern cell borders where
+the device-to-tile map is the identity and bicubic sampling bleeds
+across the border in the reference but only one pixel deep here.
+The remaining filter tests differ by one coverage step on layer
+edges. A fix for the curve edge steps would have to change the
+supersampled scan converter shared by every fill, so it was left
+out of this round.
 
 One small example from the earlier fork at commit `13e4834a`. A 300 by
 300 SVG with a rectangle, a circle, a translucent triangle and a stroked
