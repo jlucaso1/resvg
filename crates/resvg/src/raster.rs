@@ -473,7 +473,8 @@ fn fill_supersampled<S: FillSink>(
             continue;
         }
         let n = pts.len();
-        for i in 0..n {
+        let seg_count = if sub.closed { n } else { n.saturating_sub(1) };
+        for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
             if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
@@ -636,7 +637,8 @@ fn fill_center<S: FillSink>(
             continue;
         }
         let n = pts.len();
-        for i in 0..n {
+        let seg_count = if sub.closed { n } else { n.saturating_sub(1) };
+        for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
             if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
@@ -940,7 +942,8 @@ fn sweep<S: FillSink>(
             maxy = maxy.max(p.1);
         }
         let n = pts.len();
-        for i in 0..n {
+        let seg_count = if sub.closed { n } else { n.saturating_sub(1) };
+        for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
             if a == b || a.1 == b.1 {
