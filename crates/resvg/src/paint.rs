@@ -358,7 +358,18 @@ impl Paint {
     }
 
     pub fn center_flat(&self) -> bool {
-        matches!(self, Paint::Pattern { .. } | Paint::Image { .. })
+        // Nonlinear paints are sampled at the pixel centre for
+        // one-pixel quads, matching per-pixel shader evaluation.
+        matches!(
+            self,
+            Paint::Pattern { .. } | Paint::Image { .. } | Paint::Radial { .. }
+        ) || matches!(
+            self,
+            Paint::Linear {
+                linear_rgb: true,
+                ..
+            }
+        )
     }
 
     /// True for paints whose colour is a sampled texel. These fills
