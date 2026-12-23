@@ -192,7 +192,9 @@ fn blend_pixel(
             let v = src_premult[i] * opacity + f64::from(dst[i]);
             out[i] = v.round_ties_even().clamp(0.0, 255.0) as u8;
         }
-        out[3] = (src_a_byte * opacity + da).round_ties_even().clamp(0.0, 255.0) as u8;
+        out[3] = (src_a_byte * opacity + da)
+            .round_ties_even()
+            .clamp(0.0, 255.0) as u8;
         return out;
     }
     let a_b = f64::from(dst[3]) / 255.0;
@@ -429,7 +431,7 @@ mod tests {
     #[test]
     fn source_over_composite_copies_opaque() {
         let mut dst_data = vec![0u8; 4 * 4];
-        let src: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 128];
+        let src: Vec<u8> = vec![255, 0, 0, 255, 0, 128, 0, 128];
         {
             let mut dst = Surface::new(&mut dst_data, 2, 1);
             composite_over(&mut dst, &src, 2, 1, 0, 0, 1.0, usvg::BlendMode::Normal);
