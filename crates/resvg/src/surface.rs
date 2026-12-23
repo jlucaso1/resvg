@@ -167,14 +167,32 @@ fn blend_pixel(
     if a_s <= 0.0 {
         return dst;
     }
+    if mode == usvg::BlendMode::Normal {
+        // Source-over in premultiplied f32, mirroring the old
+        // backend pattern pipeline: texels load scaled by
+        // 1/255, opacity scales premultiplied channels, then
+        // mad(dst, 1 - sa, src) with a ties-to-even store.
+        // Demultiplying first moves exact half values off the
+        // tie point.
+        const FACTOR: f32 = 1.0 / 255.0;
+        let opacity32 = opacity as f32;
+        let sa = (src_premult[3] as f32 * FACTOR) * opacity32;
+        let inv_sa = 1.0 - sa;
+        return std::array::from_fn(|i| {
+            let src = (src_premult[i] as f32 * FACTOR) * opacity32;
+            let dst_f = f32::from(dst[i]) * FACTOR;
+            let out = dst_f.mul_add(inv_sa, src);
+            (out.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8
+        });
+    }
     if mode == usvg::BlendMode::PlusLighter {
         let da = f64::from(dst[3]);
         let mut out = [0u8; 4];
         for i in 0..3 {
             let v = src_premult[i] * opacity + f64::from(dst[i]);
-            out[i] = v.round().clamp(0.0, 255.0) as u8;
+            out[i] = v.round_ties_even().clamp(0.0, 255.0) as u8;
         }
-        out[3] = (src_a_byte * opacity + da).round().clamp(0.0, 255.0) as u8;
+        out[3] = (src_a_byte * opacity + da).round_ties_even().clamp(0.0, 255.0) as u8;
         return out;
     }
     let a_b = f64::from(dst[3]) / 255.0;
@@ -194,16 +212,16 @@ fn blend_pixel(
             [cb[0] as f32, cb[1] as f32, cb[2] as f32, a_b as f32],
             [cs[0] as f32, cs[1] as f32, cs[2] as f32, a_s as f32],
         );
-        return std::array::from_fn(|i| (out[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+        return std::array::from_fn(|i| (out[i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8);
     }
     let blended = nonseparable_blend(mode, cb, cs);
     let a_o = a_s + a_b - a_s * a_b;
     let mut out = [0u8; 4];
     for i in 0..3 {
         let co = a_s * (1.0 - a_b) * cs[i] + a_s * a_b * blended[i] + (1.0 - a_s) * a_b * cb[i];
-        out[i] = (co * 255.0).round().clamp(0.0, 255.0) as u8;
+        out[i] = (co * 255.0).round_ties_even().clamp(0.0, 255.0) as u8;
     }
-    out[3] = (a_o * 255.0).round().clamp(0.0, 255.0) as u8;
+    out[3] = (a_o * 255.0).round_ties_even().clamp(0.0, 255.0) as u8;
     out
 }
 
@@ -356,6 +374,8 @@ pub fn composite_transformed(
 }
 
 fn scale_premult(px: &mut [u8], m: u32) {
+    // DestinationIn in the old backend low-precision pipeline:
+    // div255(c * m) = (c * m + 255) >> 8.
     if m == 255 {
         return;
     }
@@ -364,7 +384,7 @@ fn scale_premult(px: &mut [u8], m: u32) {
         return;
     }
     for c in px.iter_mut() {
-        *c = ((*c as u32 * m + 127) / 255) as u8;
+        *c = ((*c as u32 * m + 255) >> 8) as u8;
     }
 }
 
