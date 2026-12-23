@@ -754,30 +754,47 @@ fn fill_supersampled<S: FillSink>(
     order.sort_by_key(|&i| segs[i].top);
     let sy0 = row0 * 4;
     let sy1 = row1 * 4;
-    let mut active: Vec<usize> = Vec::new();
+    // Active edges stay sorted by (x, activation order). The
+    // activation index breaks equal-x ties in the same order the
+    // per-subrow stable sort used, so span pairing is unchanged.
+    // Edge x values advance by their slope each subrow, so the
+    // list only needs an insertion pass after each advance.
+    let mut active: Vec<(i64, i32, usize, usize)> = Vec::new();
     let mut next = 0usize;
-    let mut keyed: Vec<(i64, i32, usize)> = Vec::new();
+    let mut prev_sy = sy0;
     for sy in sy0..sy1 {
-        while next < order.len() && segs[order[next]].top <= sy {
-            active.push(order[next]);
-            next += 1;
+        if sy > prev_sy {
+            let d = i64::from(sy - prev_sy);
+            for entry in &mut active {
+                entry.0 += segs[entry.2].slope * d;
+            }
+            prev_sy = sy;
+            for i in 1..active.len() {
+                let mut j = i;
+                while j > 0 && (active[j - 1].0, active[j - 1].3) > (active[j].0, active[j].3) {
+                    active.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
         }
-        active.retain(|&i| segs[i].bottom > sy);
+        while next < order.len() && segs[order[next]].top <= sy {
+            let si = order[next];
+            let seg = &segs[si];
+            let x = seg.x_top + seg.slope * i64::from(sy - seg.top);
+            let seq = next;
+            next += 1;
+            let pos = active.partition_point(|a| (a.0, a.3) < (x, seq));
+            active.insert(pos, (x, seg.delta, si, seq));
+        }
+        active.retain(|a| segs[a.2].bottom > sy);
         if active.is_empty() {
             continue;
         }
         let py = sy / 4;
         let s = sy % 4;
         let max_value: u8 = (64 - ((s + 1) >> 2)) as u8;
-        keyed.clear();
-        for &i in &active {
-            let seg = &segs[i];
-            let x = seg.x_top + seg.slope * i64::from(sy - seg.top);
-            keyed.push((x, seg.delta, i));
-        }
-        keyed.sort_by_key(|k| k.0);
         let row_off = ((py - row0) as usize) * cols;
-        for_each_span(&keyed, rule, |li, ri| {
+        let mut span = |li: usize, ri: usize| {
             let xl = seg_x_sub(&segs[li], sy).max(col0 * 4);
             let xr = seg_x_sub(&segs[ri], sy).min(col1 * 4);
             if xr <= xl {
@@ -809,7 +826,29 @@ fn fill_supersampled<S: FillSink>(
                     alpha[idx] = alpha[idx].saturating_add((fe << 4) as u8);
                 }
             }
-        });
+        };
+        match rule {
+            usvg::FillRule::NonZero => {
+                let mut winding: i32 = 0;
+                let mut start: Option<usize> = None;
+                for &(_, delta, ei, _) in &active {
+                    let before = winding;
+                    winding += delta;
+                    if before == 0 && winding != 0 {
+                        start = Some(ei);
+                    } else if before != 0 && winding == 0 {
+                        if let Some(s) = start.take() {
+                            span(s, ei);
+                        }
+                    }
+                }
+            }
+            usvg::FillRule::EvenOdd => {
+                for pair in active.chunks_exact(2) {
+                    span(pair[0].2, pair[1].2);
+                }
+            }
+        }
     }
     for (ri, row_alpha) in alpha.chunks_exact(cols).enumerate() {
         let row = row0 + ri as i32;
