@@ -82,13 +82,35 @@ fn join_points(p: Pt, d_in: Pt, d_out: Pt, hw: f64, side: f64, params: &StrokePa
             let factor = 1.0 / cos_half;
             if factor <= params.miterlimit {
                 vec![add(p, mul(bis, hw * factor))]
+            } else if params.join == usvg::LineJoin::MiterClip && is_outer(side, d_in, d_out) {
+                // Clip the miter at the limit distance along the
+                // bisector, intersecting the two offset edge lines.
+                let limit_dist = params.miterlimit * hw;
+                let clip = |pt: Pt, d: Pt| -> Option<Pt> {
+                    let denom = dot(d, bis);
+                    if denom.abs() < 1e-12 {
+                        return None;
+                    }
+                    let s = (limit_dist - dot(sub(pt, p), bis)) / denom;
+                    Some(add(pt, mul(d, s)))
+                };
+                match (clip(pt_in, d_in), clip(pt_out, d_out)) {
+                    (Some(c1), Some(c2)) => vec![c1, c2],
+                    _ => vec![pt_in, pt_out],
+                }
             } else {
-                // MiterClip falls back to bevel past the limit in
-                // this implementation.
                 vec![pt_in, pt_out]
             }
         }
     }
+}
+
+fn is_outer(side: f64, d_in: Pt, d_out: Pt) -> bool {
+    // The turn is toward a side when cross(d_in, d_out) has the
+    // side's sign, since dot(perp(d_in), d_out) equals the cross
+    // product. The outer side is the side opposite the turn.
+    let turn = cross(d_in, d_out);
+    if side > 0.0 { turn < 0.0 } else { turn > 0.0 }
 }
 
 fn dot_polygon(center: Pt, dir: Pt, hw: f64, cap: usvg::LineCap) -> Vec<Pt> {
