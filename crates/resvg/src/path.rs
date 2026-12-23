@@ -255,8 +255,8 @@ fn build_paint(
             })
         }
         usvg::Paint::Pattern(pattern) => {
-            let (tile, inv) = render_pattern_tile(pattern, transform, ctx)?;
-            let sampling = if crate::paint::is_translation_only(inv) {
+            let (tile, inv, nearest) = render_pattern_tile(pattern, transform, ctx)?;
+            let sampling = if nearest {
                 crate::paint::Sampling::Nearest
             } else {
                 crate::paint::Sampling::Bicubic
@@ -299,7 +299,7 @@ fn render_pattern_tile(
     pattern: &usvg::Pattern,
     transform: usvg::Transform,
     ctx: &Context,
-) -> Option<(Tile, Affine)> {
+) -> Option<(Tile, Affine, bool)> {
     let ts2 = transform.pre_concat(pattern.transform());
     let (sx, sy) = ts2.get_scale();
 
@@ -344,5 +344,20 @@ fn render_pattern_tile(
         f: 0.0,
     };
     let inv = scale.concat(shift).concat(patt_inv).concat(node_inv);
-    Some((tile, inv))
+    // The old backend downgraded bicubic to nearest when the
+    // inverted combined shader transform was exactly identity or
+    // translation-only in f32. Replicate that check on the same
+    // f32 composition, because its rounding decides the quality
+    // for transformed clones whose f64 inverse lands on identity.
+    let sx32 = img_w as f32 / rect.width();
+    let sy32 = img_h as f32 / rect.height();
+    let mut ts = usvg::Transform::identity();
+    ts = ts.pre_concat(pattern.transform());
+    ts = ts.pre_translate(rect.x(), rect.y());
+    ts = ts.pre_scale(1.0 / sx32, 1.0 / sy32);
+    let combined = ts.post_concat(transform);
+    let nearest = combined
+        .invert()
+        .map_or(false, |i| i.is_identity() || i.is_translate());
+    Some((tile, inv, nearest))
 }

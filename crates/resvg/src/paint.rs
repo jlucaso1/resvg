@@ -91,13 +91,15 @@ impl Tile {
             }
         }
         // Clamp0 then ClampA, as the old backend pipeline applies
-        // after bicubic sampling.
+        // after bicubic sampling. Bicubic overshoot can push the
+        // alpha past 255, and the old pipeline clamped it there.
         for c in 0..4 {
             acc[c] = acc[c].max(0.0);
         }
         for c in 0..3 {
             acc[c] = acc[c].min(acc[3]);
         }
+        acc[3] = acc[3].min(255.0);
         acc
     }
 }
