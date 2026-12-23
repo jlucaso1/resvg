@@ -76,7 +76,8 @@ Known gaps:
   (0.7816). The icon files match upstream within the calibration
   noise band. See the comparison table below. A later front moved the
   gradient-filter ratio. Its run sits in the gradient front subsection
-  below.
+  below. A later front moved the large-illustration ratio too. Its
+  runs sit in the large illustration front subsection below.
 - The fork binary is larger than upstream (stripped size
   4,200,104 bytes against 3,937,992 bytes). Peak RSS on the large
   corpus files is also slightly higher for the fork. See the
@@ -206,6 +207,50 @@ instruction, before and after. Pattern sampling remains the largest
 fork-only cost on the file and this front did not change it. Details,
 the A/A calibration run for this session and the losses on the other
 corpus files sit in `bench/README.md`.
+
+### Large illustration front runs
+
+A later front targeted `large-illustration.svg`. Its code commit is
+`9a79c953` (fully covered spans in the solid and lowp fill sinks take
+row slice fast paths, the supersampler adds interior coverage over a
+slice with saturating adds, and span pairing no longer allocates per
+subrow). It sits on `8d58f3fb`. The normal compositing specialization
+at `41cc70e8` from the gradient front is part of the same head and
+carries the compositing half of the gain on this file. Both changes
+keep the old arithmetic and rounding, so output bytes do not change.
+The strict suite passes 1859 of 1859 at this head, and renders of all
+six corpus files match the `c4d455f` fork binary byte for byte.
+
+Two A/B runs sit in `bench/results/2026-12-23-large-span-ab/` and
+`bench/results/2026-12-23-large-span-ab-2/`. Both used upstream at
+`d08bae06` and the fork at `9a79c953`, with 7 timed reps and 2 warmup
+reps per file under the `--max-load1 2` guard. On large-illustration
+the fork to upstream ratio is 1.0134 in the first run (389.2 ms
+against 384.1 ms) and 1.0298 in the second run (394.3 ms against
+382.9 ms). The ratio was 1.4488 in the final run and 1.1724 at
+`41cc70e8` in the gradient front run. Both new ratios sit inside the
+final A/A calibration band of 0.8983 to 1.0631, so this file no longer
+proves a fork loss on this machine. Corpus totals of the per-file
+medians are 989.2 ms upstream and 959.0 ms for the fork in the first
+run, and 986.7 ms against 956.5 ms in the second run. The stripped
+fork binary is still 4,200,104 bytes. Peak fork RSS on
+large-illustration is 31,448 KiB in the first run and 31,452 KiB in
+the second run, against 31,408 KiB in the final run and 31,448 KiB at
+`41cc70e8`. Upstream peaks at 30,304 KiB in both new runs.
+
+Callgrind Ir on one large-illustration render counts 3,554,325,087
+instructions for the fork at `c4d455f`, 1,905,729,658 at `9a79c953`,
+and 2,028,858,800 for upstream. Before this front the largest costs
+on this file were `blend_pixel` at 1,439,813,416 Ir (40.51 percent)
+and the solid fill sweep at 403,817,222 Ir. The six translucent
+layers account for 1,328,236,492 Ir of the `blend_pixel` total and
+the 900 small shapes for 111,576,924 Ir, from renders with those
+parts removed. At `9a79c953` the specialized composite loop costs
+407,480,512 Ir and the solid sweep costs 156,056,102 Ir. PNG
+compression costs 758,828,039 Ir in both fork binaries and in
+upstream. Gradient sampling proper stays in `paint.rs` and this
+front did not change it. Details and the per-file tables for both
+runs sit in `bench/README.md`.
 
 ### Sampled pattern and image fill
 

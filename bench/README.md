@@ -335,6 +335,128 @@ python3 bench/bench.py \
   --corpus bench/corpus-generated --out bench/results/2026-12-23-gradient-ab-1
 ```
 
+### Large illustration front runs
+
+These runs measure the large-illustration front. The fork binary is
+commit `9a79c953ed938ad2f6e7af35d2f33aa9344969d1`. That head holds
+this front commit `9a79c953` on top of `8d58f3fb`, which records the
+gradient front runs above. The code in the binary is the same as at
+`347d846d`, the parent before the rebase onto `8d58f3fb`, because that
+commit only changes `README.md` and `bench/`. Upstream is commit
+`d08bae066591076d8a77abf5b834ad19b91ea9c2`. Both binaries were built
+with `cargo build --release -p resvg --bin resvg` on this machine.
+The stripped fork binary is 4,200,104 bytes, the same byte count as
+at `de4a9a10` and at `41cc70e8`. The unstripped fork binary is
+5,574,160 bytes. Upstream sizes are unchanged from the final runs.
+No `t3-lock` binary was on PATH for these runs either. `bench.py`
+took its flock on `/tmp/opencode/bench.lock` and each run passed the
+`--max-load1 2` check after taking the lock and before measuring. The
+recorded concurrent build list at the start of each run is empty.
+Several attempts before the first accepted run were refused by the
+load guard while other fronts worked on the same machine. The load
+value stored in `results.json` is sampled when the results file is
+written, after measuring.
+
+The two A/B runs used 7 timed reps and 2 warmup reps per file.
+
+Run 1 is in `results/2026-12-23-large-span-ab/`.
+
+| file | upstream median ms | fork median ms | fork/upstream | upstream RSS KiB | fork RSS KiB |
+|---|---|---|---|---|---|
+| gradient-filter.svg | 277.4 | 329.2 | 1.1867 | 16,292 | 16,960 |
+| icon-medium.svg | 11.3 | 9.3 | 0.8238 | 11,400 | 11,400 |
+| icon-small.svg | 3.9 | 3.9 | 1.0054 | 11,412 | 11,408 |
+| large-illustration.svg | 384.1 | 389.2 | 1.0134 | 30,304 | 31,448 |
+| strokes.svg | 262.6 | 174.7 | 0.6651 | 14,052 | 15,484 |
+| text-heavy.svg | 50.0 | 52.7 | 1.0546 | 19,364 | 19,660 |
+
+Run 2 is in `results/2026-12-23-large-span-ab-2/`.
+
+| file | upstream median ms | fork median ms | fork/upstream | upstream RSS KiB | fork RSS KiB |
+|---|---|---|---|---|---|
+| gradient-filter.svg | 284.1 | 333.2 | 1.1728 | 16,292 | 16,964 |
+| icon-medium.svg | 10.6 | 9.5 | 0.8956 | 11,396 | 11,396 |
+| icon-small.svg | 3.9 | 3.9 | 1.0152 | 11,412 | 11,408 |
+| large-illustration.svg | 382.9 | 394.3 | 1.0298 | 30,304 | 31,452 |
+| strokes.svg | 266.4 | 172.7 | 0.6485 | 14,048 | 15,492 |
+| text-heavy.svg | 38.7 | 42.8 | 1.1038 | 19,364 | 19,660 |
+
+The corpus total of the per-file medians is 989.2 ms upstream and
+959.0 ms for the fork in run 1, and 986.7 ms against 956.5 ms in
+run 2. Both ratios are 0.9694. On large-illustration the ratio was
+1.4488 in the final run and 1.1724 at `41cc70e8` in the gradient
+front run. It is 1.0134 and 1.0298 in these runs. Both sit inside
+the final A/A calibration band of 0.8983 to 1.0631, so this file no
+longer proves a fork loss on this machine. Gradient-filter stays
+outside the band in both runs (1.1867 and 1.1728 here, 1.2125 at
+`41cc70e8`). Strokes stays faster than upstream in both runs.
+Text-heavy is 1.0546 in run 1 and 1.1038 in run 2. Its reps spread
+wider than the other files in run 1, where both binaries took longer
+absolute times than in run 2, so read that file with care. Icon-medium
+is faster than upstream in both runs at medians near 10 ms, where
+small absolute changes move the ratio a lot. Peak median RSS over
+the corpus is 31,448 KiB and 31,452 KiB for the fork on
+large-illustration, against 31,408 KiB in the final run. Upstream
+peaks at 30,304 KiB in both runs. The fork peak sits about 40 KiB
+above the final run value on a 31 MiB peak.
+
+Callgrind Ir on one large-illustration render counts
+3,554,325,087 instructions for the fork at `c4d455f`, 2,028,858,800
+for upstream, and 1,905,729,658 at `9a79c953`. Ir counts executed
+instructions and does not depend on machine load. At `c4d455f` the
+largest fork costs were `blend_pixel` at 1,439,813,416 Ir (40.51
+percent), the solid fill sweep at 403,817,222 Ir, `LowpSink::put` at
+240,868,767 Ir, and `sample_lowp_bytes` at 321,059,991 Ir across its
+two clones. PNG compression costs 758,828,039 Ir in the fork at
+`c4d455f` and in upstream, so that part is shared. Renders with parts
+of the file removed split the `blend_pixel` total. The sky and sun
+gradients alone give 1,269,838,757 Ir in total. Adding the six
+translucent layers brings `blend_pixel` to 1,328,236,492 Ir. Adding
+the 900 small shapes instead brings it to 111,576,924 Ir. The solid
+sweep splits the same way, 336,221,822 Ir for the layers and
+67,595,339 Ir for the small shapes. At `9a79c953` the specialized
+normal composite loop costs 407,480,512 Ir and the solid sweep costs
+156,056,102 Ir. The lowp span path, its blend helper, and the lowp
+sweep together cost about 344,000,000 Ir, against about 655,000,000
+Ir for `put`, the sampling calls, and the sweep at `c4d455f`. The
+sampling arithmetic in `paint.rs` belongs to the gradient front and
+this front did not change it. This front kept the compositing
+specialization from `41cc70e8` after a rebase instead of carrying a
+duplicate copy of the same loop. Its own commit adds the solid span
+fast path, the coverage-255 fallback for lowp paints without a span
+form, slice saturating adds in the supersampler interior, span
+pairing without a per-subrow allocation, and an inlined lowp straight
+sample helper. Fork renders under callgrind differ from native
+renders in some pixels already at `c4d455f`, so Ir here is an
+instruction count only. Native renders were checked byte for byte
+separately.
+
+The cargo integration suite at this head passed 1859 tests and
+failed 0 in strict mode. `known-diffs.txt` is empty and unchanged.
+Native CLI renders of all six corpus files at this head match the
+fork binary at `c4d455f` byte for byte. The strict run was taken on
+the same code tree before the rebase onto `8d58f3fb`. That commit
+changes only `README.md` and `bench/`, and the rebuilt binary at
+`9a79c953` has the same sha256 as the binary built for the strict
+run code, `9fff4141ca5e575bc8d3e4ac28338edbde217bcf0f4463fc1a3fd39e5e908712`.
+
+The commands behind these runs were these:
+
+```sh
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/fork-resvg \
+  --upstream-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --fork-commit 9a79c953ed938ad2f6e7af35d2f33aa9344969d1 \
+  --reps 7 --warmup 2 --max-load1 2 \
+  --corpus bench/corpus-generated --out bench/results/2026-12-23-large-span-ab
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/fork-resvg \
+  --upstream-commit d08bae066591076d8a77abf5b834ad19b91ea9c2 \
+  --fork-commit 9a79c953ed938ad2f6e7af35d2f33aa9344969d1 \
+  --reps 7 --warmup 2 --max-load1 2 \
+  --corpus bench/corpus-generated --out bench/results/2026-12-23-large-span-ab-2
+```
+
 ### Fidelity calibration
 
 The cargo integration suite ran in the fork tree.
