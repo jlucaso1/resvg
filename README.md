@@ -186,6 +186,26 @@ channel. The mean of the largest channel difference per pixel is 0.227.
 The largest straight-channel difference is 255 at pixels with alpha at
 most 2, where the premultiplied values differ by one step.
 
+### Reproduce the comparison
+
+`bench/README.md` gives the full method, the corpus layout and the limits
+of each number. The commands below produce the corpus timings and the
+strict suite counts.
+
+```sh
+cargo build --release -p resvg --bin resvg
+python3 bench/gen_corpus.py bench/corpus-generated
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/fork-resvg \
+  --upstream-commit <upstream-sha> --fork-commit <fork-sha> \
+  --max-load1 2 \
+  --corpus bench/corpus-generated --out bench/results/<run-name>
+RESVG_STRICT_DIFFS=1 cargo test --release --test integration
+```
+
+The bench script stores the size and sha256 of each binary in its results
+file. Quote a timing only with the load average recorded next to it.
+
 ## resvg
 [![Build Status](https://github.com/linebender/resvg/actions/workflows/main.yml/badge.svg)](https://github.com/linebender/resvg/actions)
 [![crates.io](https://img.shields.io/crates/v/resvg.svg)](https://crates.io/crates/resvg)
