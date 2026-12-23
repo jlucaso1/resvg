@@ -36,7 +36,6 @@ mod path;
 mod pixmap;
 mod raster;
 mod render;
-mod stroke;
 mod surface;
 
 pub(crate) use surface::Surface;

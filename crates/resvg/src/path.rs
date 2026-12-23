@@ -3,16 +3,13 @@
 
 use crate::affine::Affine;
 use crate::flatten::Subpath;
-use crate::flatten::{flatten_path, flatten_path_tiny};
+use crate::flatten::flatten_path_tiny;
 use crate::paint::{Paint, Spread, Stop, Tile};
 use crate::raster::{
     fill_polygons, fill_polygons_exact, fill_polygons_sampled, fill_polygons_sampled_exact,
 };
 use crate::render::Context;
-use crate::stroke::{StrokeParams, stroke_to_polygons};
 use crate::surface::{Layer, Surface};
-
-const FLATTEN_TOLERANCE: f64 = 0.2;
 
 pub fn render(
     path: &usvg::Path,
@@ -69,59 +66,29 @@ fn stroke_path(
         return None;
     }
     let aa = path.rendering_mode().use_shape_antialiasing();
-    let hairline = aa && is_hairline(ts, f64::from(stroke.width().get()));
-    if stroke.dasharray().is_none() {
-        // Stroke the original segments and fill the outline
-        // curves in device space, as the old backend did.
-        // Dashed strokes keep the polyline path below.
-        let res_scale = crate::curve_stroke::compute_resolution_scale(transform);
-        let outline = crate::curve_stroke::stroke_outline(
-            path.data(),
-            stroke.width().get(),
-            stroke.linecap(),
-            stroke.linejoin(),
-            stroke.miterlimit().get(),
-            res_scale,
-        )?;
-        let polys = flatten_path_tiny(&outline, ts);
-        draw_polygons(
-            surface,
-            &polys,
-            usvg::FillRule::NonZero,
-            aa,
-            hairline,
-            &paint,
-        );
-        return Some(());
-    }
-    let user_polys = flatten_path(path.data(), Affine::IDENTITY, FLATTEN_TOLERANCE / max_scale);
-    let params = StrokeParams {
-        width: f64::from(stroke.width().get()),
-        cap: stroke.linecap(),
-        join: stroke.linejoin(),
-        miterlimit: f64::from(stroke.miterlimit().get()),
-        dasharray: stroke.dasharray().map(|d| d.to_vec()),
-        dashoffset: stroke.dashoffset(),
-    };
-    let outlines = stroke_to_polygons(&user_polys, &params);
-    let device_polys: Vec<crate::flatten::Subpath> = outlines
-        .into_iter()
-        .map(|mut sub| {
-            for p in sub.points.iter_mut() {
-                *p = ts.apply(p.0, p.1);
-            }
-            sub
-        })
-        .collect();
     // Tiny-skia draws strokes at most one device pixel wide with
     // its hairline walker. Exact area coverage of the outline
     // matches that walker where supersampled outline coverage
     // does not, so hairline strokes take the exact path below.
-    debug_assert_eq!(hairline, aa && is_hairline(ts, params.width));
+    let hairline = aa && is_hairline(ts, f64::from(stroke.width().get()));
 
+    // Dash and stroke the original segments, then fill the
+    // outline curves in device space, as the old backend did.
+    let res_scale = crate::curve_stroke::compute_resolution_scale(transform);
+    let dash = stroke.dasharray().map(|array| (array, stroke.dashoffset()));
+    let outline = crate::curve_stroke::stroke_outline(
+        path.data(),
+        stroke.width().get(),
+        stroke.linecap(),
+        stroke.linejoin(),
+        stroke.miterlimit().get(),
+        res_scale,
+        dash,
+    )?;
+    let polys = flatten_path_tiny(&outline, ts);
     draw_polygons(
         surface,
-        &device_polys,
+        &polys,
         usvg::FillRule::NonZero,
         aa,
         hairline,

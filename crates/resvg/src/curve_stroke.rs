@@ -313,6 +313,16 @@ impl<'a> SegIter<'a> {
         }
     }
 
+    fn next_verb(&self) -> Option<Verb> {
+        self.segs.get(self.verb_index).map(|seg| match seg {
+            Seg::MoveTo(_) => Verb::Move,
+            Seg::LineTo(_) => Verb::Line,
+            Seg::QuadTo(_, _) => Verb::Quad,
+            Seg::CubicTo(_, _, _) => Verb::Cubic,
+            Seg::Close => Verb::Close,
+        })
+    }
+
     fn has_valid_tangent(&self) -> bool {
         let mut iter = self.clone();
         while let Some(segment) = iter.next() {
@@ -485,6 +495,14 @@ impl Builder {
 
     fn conic_points_to(&mut self, pt1: Pt, pt2: Pt, weight: f32) {
         self.conic_to(pt1.x, pt1.y, pt2.x, pt2.y, weight);
+    }
+
+    fn quad_to_pt(&mut self, p1: Pt, p2: Pt) {
+        self.quad_to(p1.x, p1.y, p2.x, p2.y);
+    }
+
+    fn cubic_to_pt(&mut self, p1: Pt, p2: Pt, p3: Pt) {
+        self.cubic_to(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
     }
 
     fn close(&mut self) {
@@ -722,6 +740,18 @@ fn find_unit_quad_roots(a: f32, b: f32, c: f32, roots: &mut [NFE; 3]) -> usize {
         }
     }
     roots_offset
+}
+
+fn chop_quad_at(src: &[Pt], t: NFE, dst: &mut [Pt; 5]) {
+    let (p0, p1, p2) = (src[0], src[1], src[2]);
+    let tt = t.get();
+    let p01 = interp(p0, p1, tt);
+    let p12 = interp(p1, p2, tt);
+    dst[0] = p0;
+    dst[1] = p01;
+    dst[2] = interp(p01, p12, tt);
+    dst[3] = p12;
+    dst[4] = p2;
 }
 
 fn chop_cubic_at2(src: &[Pt; 4], t: NFE, dst: &mut [Pt]) {
@@ -2876,8 +2906,10 @@ pub fn compute_resolution_scale(transform: usvg::Transform) -> f32 {
 }
 
 /// Stroke `path` in user space and return the outline path,
-/// also in user space. Returns `None` when stroking fails or
-/// the width is not positive and finite.
+/// also in user space. `dash` is the dash array and offset to
+/// apply first; an invalid dash specification strokes solid,
+/// as in the old backend. Returns `None` when stroking fails
+/// or the width is not positive and finite.
 pub fn stroke_outline(
     path: &usvg::geom::path::Path,
     width: f32,
@@ -2885,6 +2917,7 @@ pub fn stroke_outline(
     join: usvg::LineJoin,
     miter_limit: f32,
     res_scale: f32,
+    dash: Option<(&[f32], f32)>,
 ) -> Option<usvg::geom::path::Path> {
     if !(width > 0.0) || !width.is_finite() {
         return None;
@@ -2906,7 +2939,19 @@ pub fn stroke_outline(
         })
         .collect();
 
-    let outline = Stroker::new().stroke_inner(&segs, width, miter_limit, cap, join, res_scale)?;
+    let dashed_owned;
+    let segs: &[Seg] = match dash {
+        Some((array, offset)) => match StrokeDash::new(array.to_vec(), offset) {
+            Some(dash) => {
+                dashed_owned = dash_impl(&segs, &dash, res_scale)?;
+                &dashed_owned
+            }
+            None => &segs,
+        },
+        None => &segs,
+    };
+
+    let outline = Stroker::new().stroke_inner(segs, width, miter_limit, cap, join, res_scale)?;
 
     let mut builder = usvg::geom::path::PathBuilder::new();
     for seg in outline {
@@ -2961,5 +3006,713 @@ mod tests {
         let out = outline_of("", 2.0).expect("outline");
         assert!(!out.is_empty());
         assert!(matches!(out[0], Seg::MoveTo(_)));
+    }
+}
+
+// Dashing, following the Skia dash path effect and contour
+// measure as implemented by the tiny-skia-path dash module.
+
+struct StrokeDash {
+    array: Vec<f32>,
+    interval_len: f32,
+    first_len: f32,
+    first_index: usize,
+}
+
+impl StrokeDash {
+    fn new(dash_array: Vec<f32>, dash_offset: f32) -> Option<Self> {
+        if !dash_offset.is_finite() {
+            return None;
+        }
+        if dash_array.len() < 2 || dash_array.len() % 2 != 0 {
+            return None;
+        }
+        if dash_array.iter().any(|n| *n < 0.0) {
+            return None;
+        }
+        let interval_len: f32 = dash_array.iter().sum();
+        if !(interval_len > 0.0) || !interval_len.is_finite() {
+            return None;
+        }
+        let dash_offset = adjust_dash_offset(dash_offset, interval_len);
+        debug_assert!(dash_offset >= 0.0);
+        debug_assert!(dash_offset < interval_len);
+
+        let (first_len, first_index) = find_first_interval(&dash_array, dash_offset);
+        debug_assert!(first_len >= 0.0);
+        debug_assert!(first_index < dash_array.len());
+
+        Some(StrokeDash {
+            array: dash_array,
+            interval_len,
+            first_len,
+            first_index,
+        })
+    }
+}
+
+fn adjust_dash_offset(mut offset: f32, len: f32) -> f32 {
+    if offset < 0.0 {
+        offset = -offset;
+        if offset > len {
+            offset %= len;
+        }
+        offset = len - offset;
+        debug_assert!(offset <= len);
+        if offset == len {
+            offset = 0.0;
+        }
+        offset
+    } else if offset >= len {
+        offset % len
+    } else {
+        offset
+    }
+}
+
+fn find_first_interval(dash_array: &[f32], mut dash_offset: f32) -> (f32, usize) {
+    for (i, gap) in dash_array.iter().copied().enumerate() {
+        if dash_offset > gap || (dash_offset == gap && gap != 0.0) {
+            dash_offset -= gap;
+        } else {
+            return (gap - dash_offset, i);
+        }
+    }
+    (dash_array[0], 0)
+}
+
+const MAX_T_VALUE: u32 = 0x3fff_ffff;
+
+struct ContourMeasureIter<'a> {
+    iter: SegIter<'a>,
+    tolerance: f32,
+}
+
+impl<'a> ContourMeasureIter<'a> {
+    fn new(segs: &'a [Seg], res_scale: f32) -> Self {
+        const CHEAP_DIST_LIMIT: f32 = 0.5;
+        ContourMeasureIter {
+            iter: SegIter::new(segs),
+            tolerance: CHEAP_DIST_LIMIT * res_scale.invert(),
+        }
+    }
+}
+
+impl Iterator for ContourMeasureIter<'_> {
+    type Item = ContourMeasure;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut contour = ContourMeasure::default();
+
+        let mut point_index = 0;
+        let mut distance = 0.0f32;
+        let mut have_seen_close = false;
+        let mut prev_p = Pt::zero();
+        while let Some(seg) = self.iter.next() {
+            match seg {
+                Seg::MoveTo(p0) => {
+                    contour.points.push(p0);
+                    prev_p = p0;
+                }
+                Seg::LineTo(p0) => {
+                    let prev_d = distance;
+                    distance = contour.compute_line_seg(prev_p, p0, distance, point_index);
+                    if distance > prev_d {
+                        contour.points.push(p0);
+                        point_index += 1;
+                    }
+                    prev_p = p0;
+                }
+                Seg::QuadTo(p0, p1) => {
+                    let prev_d = distance;
+                    distance = contour.compute_quad_segs(
+                        prev_p,
+                        p0,
+                        p1,
+                        distance,
+                        0,
+                        MAX_T_VALUE,
+                        point_index,
+                        self.tolerance,
+                    );
+                    if distance > prev_d {
+                        contour.points.push(p0);
+                        contour.points.push(p1);
+                        point_index += 2;
+                    }
+                    prev_p = p1;
+                }
+                Seg::CubicTo(p0, p1, p2) => {
+                    let prev_d = distance;
+                    distance = contour.compute_cubic_segs(
+                        prev_p,
+                        p0,
+                        p1,
+                        p2,
+                        distance,
+                        0,
+                        MAX_T_VALUE,
+                        point_index,
+                        self.tolerance,
+                    );
+                    if distance > prev_d {
+                        contour.points.push(p0);
+                        contour.points.push(p1);
+                        contour.points.push(p2);
+                        point_index += 3;
+                    }
+                    prev_p = p2;
+                }
+                Seg::Close => {
+                    have_seen_close = true;
+                }
+            }
+
+            if self.iter.next_verb() == Some(Verb::Move) {
+                break;
+            }
+        }
+
+        if !distance.is_finite() {
+            return None;
+        }
+
+        if have_seen_close {
+            let prev_d = distance;
+            let first_pt = contour.points[0];
+            distance = contour.compute_line_seg(
+                contour.points[point_index],
+                first_pt,
+                distance,
+                point_index,
+            );
+            if distance > prev_d {
+                contour.points.push(first_pt);
+            }
+        }
+
+        contour.length = distance;
+        contour.is_closed = have_seen_close;
+
+        if contour.points.is_empty() {
+            None
+        } else {
+            Some(contour)
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum SegmentType {
+    Line,
+    Quad,
+    Cubic,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct DashSegment {
+    distance: f32,
+    point_index: usize,
+    t_value: u32,
+    kind: SegmentType,
+}
+
+impl DashSegment {
+    fn scalar_t(&self) -> f32 {
+        debug_assert!(self.t_value <= MAX_T_VALUE);
+        const MAX_T_RECIPROCAL: f32 = 1.0 / MAX_T_VALUE as f32;
+        self.t_value as f32 * MAX_T_RECIPROCAL
+    }
+}
+
+#[derive(Default, Debug)]
+struct ContourMeasure {
+    segments: Vec<DashSegment>,
+    points: Vec<Pt>,
+    length: f32,
+    is_closed: bool,
+}
+
+impl ContourMeasure {
+    fn push_segment(
+        &self,
+        mut start_d: f32,
+        mut stop_d: f32,
+        start_with_move_to: bool,
+        pb: &mut Builder,
+    ) {
+        if start_d < 0.0 {
+            start_d = 0.0;
+        }
+        if stop_d > self.length {
+            stop_d = self.length;
+        }
+        if !(start_d <= stop_d) {
+            return;
+        }
+        if self.segments.is_empty() {
+            return;
+        }
+
+        let (seg_index, mut start_t) = match self.distance_to_segment(start_d) {
+            Some(v) => v,
+            None => return,
+        };
+        let mut seg = self.segments[seg_index];
+
+        let (stop_seg_index, stop_t) = match self.distance_to_segment(stop_d) {
+            Some(v) => v,
+            None => return,
+        };
+        let stop_seg = self.segments[stop_seg_index];
+
+        debug_assert!(stop_seg_index >= seg_index);
+        let mut p = Pt::zero();
+        if start_with_move_to {
+            compute_pos_tan(
+                &self.points[seg.point_index..],
+                seg.kind,
+                start_t,
+                Some(&mut p),
+                None,
+            );
+            pb.move_to(p.x, p.y);
+        }
+
+        if seg.point_index == stop_seg.point_index {
+            segment_to(
+                &self.points[seg.point_index..],
+                seg.kind,
+                start_t,
+                stop_t,
+                pb,
+            );
+        } else {
+            let mut new_seg_index = seg_index;
+            loop {
+                segment_to(
+                    &self.points[seg.point_index..],
+                    seg.kind,
+                    start_t,
+                    NF::ONE,
+                    pb,
+                );
+
+                let old_point_index = seg.point_index;
+                loop {
+                    new_seg_index += 1;
+                    if self.segments[new_seg_index].point_index != old_point_index {
+                        break;
+                    }
+                }
+                seg = self.segments[new_seg_index];
+
+                start_t = NF::ZERO;
+
+                if seg.point_index >= stop_seg.point_index {
+                    break;
+                }
+            }
+
+            segment_to(
+                &self.points[seg.point_index..],
+                seg.kind,
+                NF::ZERO,
+                stop_t,
+                pb,
+            );
+        }
+    }
+
+    fn distance_to_segment(&self, distance: f32) -> Option<(usize, NF)> {
+        debug_assert!(distance >= 0.0 && distance <= self.length);
+
+        let mut index = find_segment(&self.segments, distance);
+        index ^= index >> 31;
+        let index = index as usize;
+        let seg = self.segments[index];
+
+        let mut start_t = 0.0;
+        let mut start_d = 0.0;
+        if index > 0 {
+            start_d = self.segments[index - 1].distance;
+            if self.segments[index - 1].point_index == seg.point_index {
+                debug_assert!(self.segments[index - 1].kind == seg.kind);
+                start_t = self.segments[index - 1].scalar_t();
+            }
+        }
+
+        debug_assert!(seg.scalar_t() > start_t);
+        debug_assert!(distance >= start_d);
+        debug_assert!(seg.distance > start_d);
+
+        let t =
+            start_t + (seg.scalar_t() - start_t) * (distance - start_d) / (seg.distance - start_d);
+        let t = NF::new(t)?;
+        Some((index, t))
+    }
+
+    fn compute_line_seg(&mut self, p0: Pt, p1: Pt, mut distance: f32, point_index: usize) -> f32 {
+        let d = (p1 - p0).length();
+        debug_assert!(d >= 0.0);
+        let prev_d = distance;
+        distance += d;
+        if distance > prev_d {
+            debug_assert!(point_index < self.points.len());
+            self.segments.push(DashSegment {
+                distance,
+                point_index,
+                t_value: MAX_T_VALUE,
+                kind: SegmentType::Line,
+            });
+        }
+        distance
+    }
+
+    fn compute_quad_segs(
+        &mut self,
+        p0: Pt,
+        p1: Pt,
+        p2: Pt,
+        mut distance: f32,
+        min_t: u32,
+        max_t: u32,
+        point_index: usize,
+        tolerance: f32,
+    ) -> f32 {
+        if t_span_big_enough(max_t - min_t) != 0 && quad_too_curvy(p0, p1, p2, tolerance) {
+            let mut tmp = [Pt::zero(); 5];
+            let half_t = (min_t + max_t) >> 1;
+
+            chop_quad_at(&[p0, p1, p2], NFE::HALF, &mut tmp);
+            distance = self.compute_quad_segs(
+                tmp[0],
+                tmp[1],
+                tmp[2],
+                distance,
+                min_t,
+                half_t,
+                point_index,
+                tolerance,
+            );
+            distance = self.compute_quad_segs(
+                tmp[2],
+                tmp[3],
+                tmp[4],
+                distance,
+                half_t,
+                max_t,
+                point_index,
+                tolerance,
+            );
+        } else {
+            let d = (p2 - p0).length();
+            let prev_d = distance;
+            distance += d;
+            if distance > prev_d {
+                debug_assert!(point_index < self.points.len());
+                self.segments.push(DashSegment {
+                    distance,
+                    point_index,
+                    t_value: max_t,
+                    kind: SegmentType::Quad,
+                });
+            }
+        }
+
+        distance
+    }
+
+    fn compute_cubic_segs(
+        &mut self,
+        p0: Pt,
+        p1: Pt,
+        p2: Pt,
+        p3: Pt,
+        mut distance: f32,
+        min_t: u32,
+        max_t: u32,
+        point_index: usize,
+        tolerance: f32,
+    ) -> f32 {
+        if t_span_big_enough(max_t - min_t) != 0 && cubic_too_curvy(p0, p1, p2, p3, tolerance) {
+            let mut tmp = [Pt::zero(); 7];
+            let half_t = (min_t + max_t) >> 1;
+
+            chop_cubic_at2(&[p0, p1, p2, p3], NFE::HALF, &mut tmp);
+            distance = self.compute_cubic_segs(
+                tmp[0],
+                tmp[1],
+                tmp[2],
+                tmp[3],
+                distance,
+                min_t,
+                half_t,
+                point_index,
+                tolerance,
+            );
+            distance = self.compute_cubic_segs(
+                tmp[3],
+                tmp[4],
+                tmp[5],
+                tmp[6],
+                distance,
+                half_t,
+                max_t,
+                point_index,
+                tolerance,
+            );
+        } else {
+            let d = (p3 - p0).length();
+            let prev_d = distance;
+            distance += d;
+            if distance > prev_d {
+                debug_assert!(point_index < self.points.len());
+                self.segments.push(DashSegment {
+                    distance,
+                    point_index,
+                    t_value: max_t,
+                    kind: SegmentType::Cubic,
+                });
+            }
+        }
+
+        distance
+    }
+}
+
+fn find_segment(base: &[DashSegment], key: f32) -> i32 {
+    let mut lo = 0u32;
+    let mut hi = (base.len() - 1) as u32;
+
+    while lo < hi {
+        let mid = (hi + lo) >> 1;
+        if base[mid as usize].distance < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if base[hi as usize].distance < key {
+        hi += 1;
+        hi = !hi;
+    } else if key < base[hi as usize].distance {
+        hi = !hi;
+    }
+
+    hi as i32
+}
+
+fn compute_pos_tan(
+    points: &[Pt],
+    seg_kind: SegmentType,
+    t: NF,
+    pos: Option<&mut Pt>,
+    tangent: Option<&mut Pt>,
+) {
+    match seg_kind {
+        SegmentType::Line => {
+            if let Some(pos) = pos {
+                *pos = Pt::from_xy(
+                    interp1(points[0].x, points[1].x, t),
+                    interp1(points[0].y, points[1].y, t),
+                );
+            }
+            if let Some(tangent) = tangent {
+                tangent.set_normalize(points[1].x - points[0].x, points[1].y - points[0].y);
+            }
+        }
+        SegmentType::Quad => {
+            let src: &[Pt; 3] = &[points[0], points[1], points[2]];
+            if let Some(pos) = pos {
+                *pos = eval_quad_at(src, t);
+            }
+            if let Some(tangent) = tangent {
+                *tangent = eval_quad_tangent_at(src, t);
+                tangent.normalize();
+            }
+        }
+        SegmentType::Cubic => {
+            let src: &[Pt; 4] = &[points[0], points[1], points[2], points[3]];
+            if let Some(pos) = pos {
+                *pos = eval_cubic_pos_at(src, t);
+            }
+            if let Some(tangent) = tangent {
+                *tangent = eval_cubic_tangent_at(src, t);
+                tangent.normalize();
+            }
+        }
+    }
+}
+
+fn segment_to(points: &[Pt], seg_kind: SegmentType, start_t: NF, stop_t: NF, pb: &mut Builder) {
+    debug_assert!(start_t <= stop_t);
+
+    if start_t == stop_t {
+        if let Some(pt) = pb.last_point() {
+            pb.line_to(pt.x, pt.y);
+        }
+        return;
+    }
+
+    match seg_kind {
+        SegmentType::Line => {
+            if stop_t == NF::ONE {
+                pb.line_to(points[1].x, points[1].y);
+            } else {
+                pb.line_to(
+                    interp1(points[0].x, points[1].x, stop_t),
+                    interp1(points[0].y, points[1].y, stop_t),
+                );
+            }
+        }
+        SegmentType::Quad => {
+            let mut tmp0 = [Pt::zero(); 5];
+            let mut tmp1 = [Pt::zero(); 5];
+            if start_t == NF::ZERO {
+                if stop_t == NF::ONE {
+                    pb.quad_to_pt(points[1], points[2]);
+                } else {
+                    let stop_t = NFE::new_bounded(stop_t.get());
+                    chop_quad_at(points, stop_t, &mut tmp0);
+                    pb.quad_to_pt(tmp0[1], tmp0[2]);
+                }
+            } else {
+                let start_tt = NFE::new_bounded(start_t.get());
+                chop_quad_at(points, start_tt, &mut tmp0);
+                if stop_t == NF::ONE {
+                    pb.quad_to_pt(tmp0[3], tmp0[4]);
+                } else {
+                    let new_t = (stop_t.get() - start_t.get()) / (1.0 - start_t.get());
+                    let new_t = NFE::new_bounded(new_t);
+                    chop_quad_at(&tmp0[2..], new_t, &mut tmp1);
+                    pb.quad_to_pt(tmp1[1], tmp1[2]);
+                }
+            }
+        }
+        SegmentType::Cubic => {
+            let mut tmp0 = [Pt::zero(); 7];
+            let mut tmp1 = [Pt::zero(); 7];
+            let src4: &[Pt; 4] = &[points[0], points[1], points[2], points[3]];
+            if start_t == NF::ZERO {
+                if stop_t == NF::ONE {
+                    pb.cubic_to_pt(points[1], points[2], points[3]);
+                } else {
+                    let stop_t = NFE::new_bounded(stop_t.get());
+                    chop_cubic_at2(src4, stop_t, &mut tmp0);
+                    pb.cubic_to_pt(tmp0[1], tmp0[2], tmp0[3]);
+                }
+            } else {
+                let start_tt = NFE::new_bounded(start_t.get());
+                chop_cubic_at2(src4, start_tt, &mut tmp0);
+                if stop_t == NF::ONE {
+                    pb.cubic_to_pt(tmp0[4], tmp0[5], tmp0[6]);
+                } else {
+                    let new_t = (stop_t.get() - start_t.get()) / (1.0 - start_t.get());
+                    let new_t = NFE::new_bounded(new_t);
+                    let rest4: &[Pt; 4] = &[tmp0[3], tmp0[4], tmp0[5], tmp0[6]];
+                    chop_cubic_at2(rest4, new_t, &mut tmp1);
+                    pb.cubic_to_pt(tmp1[1], tmp1[2], tmp1[3]);
+                }
+            }
+        }
+    }
+}
+
+fn t_span_big_enough(t_span: u32) -> u32 {
+    debug_assert!(t_span <= MAX_T_VALUE);
+    t_span >> 10
+}
+
+fn quad_too_curvy(p0: Pt, p1: Pt, p2: Pt, tolerance: f32) -> bool {
+    let dx = (p1.x).half() - (p0.x + p2.x).half().half();
+    let dy = (p1.y).half() - (p0.y + p2.y).half().half();
+    let dist = dx.abs().max(dy.abs());
+    dist > tolerance
+}
+
+fn cubic_too_curvy(p0: Pt, p1: Pt, p2: Pt, p3: Pt, tolerance: f32) -> bool {
+    let n0 = cheap_dist_exceeds_limit(
+        p1,
+        interp_safe(p0.x, p3.x, 1.0 / 3.0),
+        interp_safe(p0.y, p3.y, 1.0 / 3.0),
+        tolerance,
+    );
+    let n1 = cheap_dist_exceeds_limit(
+        p2,
+        interp_safe(p0.x, p3.x, 2.0 / 3.0),
+        interp_safe(p0.y, p3.y, 2.0 / 3.0),
+        tolerance,
+    );
+    n0 || n1
+}
+
+fn cheap_dist_exceeds_limit(pt: Pt, x: f32, y: f32, tolerance: f32) -> bool {
+    let dist = (x - pt.x).abs().max((y - pt.y).abs());
+    dist > tolerance
+}
+
+fn interp1(a: f32, b: f32, t: NF) -> f32 {
+    a + (b - a) * t.get()
+}
+
+fn interp_safe(a: f32, b: f32, t: f32) -> f32 {
+    debug_assert!((0.0..=1.0).contains(&t));
+    a + (b - a) * t
+}
+
+fn dash_impl(segs: &[Seg], dash: &StrokeDash, res_scale: f32) -> Option<Vec<Seg>> {
+    fn is_even(x: usize) -> bool {
+        x % 2 == 0
+    }
+
+    let mut pb = Builder::new();
+    let mut dash_count = 0.0f32;
+    for contour in ContourMeasureIter::new(segs, res_scale) {
+        let mut skip_first_segment = contour.is_closed;
+        let mut added_segment = false;
+        let length = contour.length;
+        let mut index = dash.first_index;
+
+        const MAX_DASH_COUNT: usize = 1000000;
+        dash_count += length * (dash.array.len() >> 1) as f32 / dash.interval_len;
+        if dash_count > MAX_DASH_COUNT as f32 {
+            return None;
+        }
+
+        let mut distance = 0.0f32;
+        let mut d_len = dash.first_len;
+
+        while distance < length {
+            debug_assert!(d_len >= 0.0);
+            added_segment = false;
+            if is_even(index) && !skip_first_segment {
+                added_segment = true;
+                contour.push_segment(distance, distance + d_len, true, &mut pb);
+            }
+
+            distance += d_len;
+
+            skip_first_segment = false;
+
+            index += 1;
+            debug_assert!(index <= dash.array.len());
+            if index == dash.array.len() {
+                index = 0;
+            }
+
+            d_len = dash.array[index];
+        }
+
+        if contour.is_closed && is_even(dash.first_index) && dash.first_len >= 0.0 {
+            contour.push_segment(0.0, dash.first_len, !added_segment, &mut pb);
+        }
+    }
+
+    if pb.is_empty() {
+        None
+    } else {
+        Some(pb.finish_segments())
     }
 }
