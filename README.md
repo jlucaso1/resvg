@@ -1,3 +1,107 @@
+# resvg fork with a risco backend
+
+This fork is based on [linebender/resvg](https://github.com/linebender/resvg).
+It replaces the tiny-skia raster backend with [risco](https://github.com/jlucaso1/risco)
+in soft CPU mode. The upstream README follows below these notes.
+Raw measurement files live in `bench/results/`.
+The tables below are updated from those files as runs land.
+Until a run lands, a cell reads `pending` and no number is quoted.
+The backend replacement is in progress on main.
+The bullets below describe the change as it lands and are corrected if the
+landed code differs.
+
+## What changed
+
+- Raster drawing goes to risco. Shapes, fills, strokes, gradients, patterns,
+  images, clips and masks are drawn into a risco RGBA surface.
+- usvg parsing and tree conversion are unchanged.
+- Text shaping in usvg is unchanged. Glyph outlines go to risco for drawing.
+- Filters run as passes over a risco surface.
+
+## Build and run
+
+```sh
+cargo build --release -p resvg --bin resvg
+./target/release/resvg input.svg output.png
+./target/release/resvg -w 300 input.svg output.png
+```
+
+Run `resvg --help` for all options.
+
+## Comparison with upstream
+
+Both binaries are built with the same profile on the same machine.
+They render the same corpus files.
+Each number names the upstream commit and the fork commit behind it,
+so a reader can rebuild both binaries and rerun the measurement.
+Losses are reported with the same prominence as wins.
+
+| Measure | Upstream | This fork |
+|---|---|---|
+| Binary size, stripped | pending | pending |
+| Median wall time, corpus total | pending | pending |
+| Peak RSS, highest value over the corpus | pending | pending |
+| Visual suite passes | pending | pending |
+
+Machine, date and commit pair land here with the first measured run.
+
+## How the numbers are produced
+
+The harness lives in `bench/`.
+`bench/README.md` gives the full method and its limits.
+The short version follows.
+
+- `bench/gen_corpus.py` writes a deterministic SVG corpus.
+  It includes small icons, a large illustration, a gradient and filter case,
+  a text case and a stroke case.
+- `bench/bench.py` times both CLI binaries on that corpus.
+  It records wall time, peak RSS from `wait4` rusage in KiB,
+  binary size, stripped size and sha256 for each binary.
+  It takes an exclusive `flock` on `/tmp/opencode/bench.lock` when that
+  directory exists, so two bench runs on one machine do not overlap.
+  It also records whether cargo or rustc processes were running at start.
+- `bench/fidelity.py` renders the upstream visual suite tests at width 300
+  and compares each output with the reference PNG.
+  A pixel differs when any channel differs by more than 1.
+  Pixels with alpha 0 on both sides never differ.
+  It reports the pass count and, per test, the mean and maximum channel
+  difference. Category figures average the per-test means.
+- The pass count from `cargo test -p resvg --test integration --release`
+  is the main fidelity figure.
+  The CLI pixel comparison is a second view of the same tests.
+
+Reproduce a run with the commands below.
+Replace the paths and commit values with your own.
+
+```sh
+cargo build --release -p resvg --bin resvg
+python3 bench/gen_corpus.py bench/corpus-generated
+python3 bench/bench.py \
+  --upstream /path/to/upstream-resvg --fork /path/to/fork-resvg \
+  --upstream-commit <upstream-sha> --fork-commit <fork-sha> \
+  --corpus bench/corpus-generated --out bench/results/<run-name>
+cargo test -p resvg --test integration --release 2>&1 | tee suite.log
+python3 bench/fidelity.py parse-cargo --log suite.log \
+  --binary-commit <fork-sha> --out bench/results/<run-name>/cargo-suite.json
+python3 bench/fidelity.py cli --bin /path/to/fork-resvg \
+  --tests-dir crates/resvg/tests --binary-commit <fork-sha> \
+  --out bench/results/<run-name>/fidelity-fork.json
+```
+
+## Known gaps
+
+- Coverage rules differ between tiny-skia and the risco soft renderer.
+  risco soft coverage follows pixel centers with a top-left rule for shared
+  edges and has no analytic coverage step.
+  Edge pixels can differ even when the geometry is correct.
+  The fidelity figures report the size of those differences.
+- Filter output is unmeasured until the first fidelity run lands.
+  Treat it as unknown, not as matching upstream.
+- Speed, binary size and memory figures are unmeasured until the first
+  bench run lands.
+
+---
+
 ## resvg
 [![Build Status](https://github.com/linebender/resvg/actions/workflows/main.yml/badge.svg)](https://github.com/linebender/resvg/actions)
 [![crates.io](https://img.shields.io/crates/v/resvg.svg)](https://crates.io/crates/resvg)
