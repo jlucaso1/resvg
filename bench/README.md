@@ -63,11 +63,16 @@ Wall time comes from a monotonic clock around the child process.
 Peak RSS comes from `wait4` rusage for that child. Units are KiB on Linux.
 
 Serialize bench runs on a shared machine.
-`bench.py` takes an exclusive `flock` on `/tmp/opencode/bench.lock` when that directory exists.
+Use the exclusive bench lock when the machine provides one.
+On the measurement workbox used for the first runs, no `t3-lock` binary was on PATH and no lock tool was in the agent tool catalog on 2026-12-23.
+Both were checked before measuring.
+`bench.py` therefore takes an exclusive `flock` on `/tmp/opencode/bench.lock` when that directory exists.
 Pass `--lock-file` to use another path.
-A run checks for concurrent cargo or rustc processes at start and records the result.
+A run records the 1 minute load average and any concurrent cargo or rustc processes at start.
 Do not run two bench runs at the same time on one machine.
 Concurrent builds pollute wall times.
+The A/A calibration run in `results/` shows the noise floor under the load recorded there.
+Treat A/B differences smaller than that noise band as unproven on that machine at that time.
 
 ## Fidelity
 

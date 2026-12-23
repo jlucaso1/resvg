@@ -146,6 +146,10 @@ def machine_info():
                     break
     except OSError:
         pass
+    try:
+        load1 = round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        load1 = None
     return {
         "platform": platform.platform(),
         "machine": platform.machine(),
@@ -153,6 +157,7 @@ def machine_info():
         "cpus": os.cpu_count(),
         "mem_total_kb": mem_total_kb,
         "python": platform.python_version(),
+        "loadavg_1min_at_start": load1,
     }
 
 
