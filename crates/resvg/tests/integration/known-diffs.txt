@@ -1,3 +1,0 @@
-tests/filters/feFlood/complex-transform
-tests/filters/feImage/link-on-an-element-with-complex-transform
-tests/filters/feTurbulence/complex-transform
