@@ -1,31 +1,28 @@
 // Copyright 2018 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-pub fn render(
-    image: &usvg::Image,
-    transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
-) {
+use crate::surface::{Layer, Surface, composite_over};
+
+pub fn render(image: &usvg::Image, transform: tiny_skia::Transform, surface: &mut Surface<'_>) {
     if !image.is_visible() {
         return;
     }
-
-    render_inner(image.kind(), transform, image.rendering_mode(), pixmap);
+    render_inner(image.kind(), transform, image.rendering_mode(), surface);
 }
 
 pub fn render_inner(
     image_kind: &usvg::ImageKind,
     transform: tiny_skia::Transform,
-    #[allow(unused_variables)] rendering_mode: usvg::ImageRendering,
-    pixmap: &mut tiny_skia::PixmapMut,
+    rendering_mode: usvg::ImageRendering,
+    surface: &mut Surface<'_>,
 ) {
     match image_kind {
         usvg::ImageKind::SVG(tree) => {
-            render_vector(tree, transform, pixmap);
+            render_vector(tree, transform, surface);
         }
         #[cfg(feature = "raster-images")]
         _ => {
-            raster_images::render_raster(image_kind, transform, rendering_mode, pixmap);
+            raster_images::render_raster(image_kind, transform, rendering_mode, surface);
         }
         #[cfg(not(feature = "raster-images"))]
         _ => {
@@ -34,32 +31,35 @@ pub fn render_inner(
     }
 }
 
-fn render_vector(
-    tree: &usvg::Tree,
-    transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
-) -> Option<()> {
-    let mut sub_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
-    crate::render(tree, transform, &mut sub_pixmap.as_mut());
-    pixmap.draw_pixmap(
+fn render_vector(tree: &usvg::Tree, transform: tiny_skia::Transform, surface: &mut Surface<'_>) {
+    let Some(mut layer) = Layer::new(surface.width(), surface.height()) else {
+        return;
+    };
+    crate::render_tree_into(tree, transform, &mut layer.surface());
+    composite_over(
+        surface,
+        &layer.data,
+        layer.width,
+        layer.height,
         0,
         0,
-        sub_pixmap.as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        tiny_skia::Transform::default(),
-        None,
+        1.0,
+        usvg::BlendMode::Normal,
     );
-
-    Some(())
 }
 
 #[cfg(feature = "raster-images")]
 mod raster_images {
     use crate::OptionLog;
+    use crate::affine::Affine;
+    use crate::flatten::Subpath;
+    use crate::paint::{Paint, Sampling, Tile};
+    use crate::raster::fill_polygons;
+    use crate::surface::Surface;
     use std::io::Cursor;
     use usvg::ImageRendering;
 
-    fn decode_raster(image: &usvg::ImageKind) -> Option<tiny_skia::Pixmap> {
+    fn decode_raster(image: &usvg::ImageKind) -> Option<Tile> {
         match image {
             usvg::ImageKind::SVG(_) => None,
             usvg::ImageKind::JPEG(data) => {
@@ -77,11 +77,16 @@ mod raster_images {
         }
     }
 
-    fn decode_png(data: &[u8]) -> Option<tiny_skia::Pixmap> {
-        tiny_skia::Pixmap::decode_png(data).ok()
+    fn decode_png(data: &[u8]) -> Option<Tile> {
+        let pixmap = tiny_skia::Pixmap::decode_png(data).ok()?;
+        Some(Tile::from_premultiplied(
+            pixmap.data(),
+            pixmap.width(),
+            pixmap.height(),
+        ))
     }
 
-    fn decode_jpeg(data: &[u8]) -> Option<tiny_skia::Pixmap> {
+    fn decode_jpeg(data: &[u8]) -> Option<Tile> {
         use zune_jpeg::zune_core::colorspace::ColorSpace;
         use zune_jpeg::zune_core::options::DecoderOptions;
 
@@ -101,72 +106,49 @@ mod raster_images {
 
         let info = decoder.info()?;
 
-        let size = tiny_skia::IntSize::from_wh(info.width as u32, info.height as u32)?;
-        tiny_skia::Pixmap::from_vec(img_data, size)
+        Some(Tile {
+            data: img_data,
+            width: info.width as u32,
+            height: info.height as u32,
+        })
     }
 
-    fn decode_gif(data: &[u8]) -> Option<tiny_skia::Pixmap> {
+    fn decode_gif(data: &[u8]) -> Option<Tile> {
         let mut decoder = gif::DecodeOptions::new();
         decoder.set_color_output(gif::ColorOutput::RGBA);
         let mut decoder = decoder.read_info(data).ok()?;
         let first_frame = decoder.read_next_frame().ok()??;
 
-        let size = tiny_skia::IntSize::from_wh(
-            u32::from(first_frame.width),
-            u32::from(first_frame.height),
-        )?;
-
-        let (w, h) = size.dimensions();
-        let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
-        rgba_to_pixmap(&first_frame.buffer, &mut pixmap);
-        Some(pixmap)
+        Some(Tile {
+            data: first_frame.buffer.to_vec(),
+            width: u32::from(first_frame.width),
+            height: u32::from(first_frame.height),
+        })
     }
 
-    fn decode_webp(data: &[u8]) -> Option<tiny_skia::Pixmap> {
-        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(data)).ok()?;
-        let mut first_frame = vec![0; decoder.output_buffer_size()?];
-        decoder.read_image(&mut first_frame).ok()?;
-
+    fn decode_webp(data: &[u8]) -> Option<Tile> {
+        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
         let (w, h) = decoder.dimensions();
-        let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
-
         if decoder.has_alpha() {
-            rgba_to_pixmap(&first_frame, &mut pixmap);
+            let mut buf = vec![0; decoder.output_buffer_size()?];
+            decoder.read_image(&mut buf).ok()?;
+            Some(Tile {
+                data: buf,
+                width: w,
+                height: h,
+            })
         } else {
-            rgb_to_pixmap(&first_frame, &mut pixmap);
-        }
-
-        Some(pixmap)
-    }
-
-    fn rgb_to_pixmap(data: &[u8], pixmap: &mut tiny_skia::Pixmap) {
-        use rgb::FromSlice;
-
-        let mut i = 0;
-        let dst = pixmap.data_mut();
-        for p in data.as_rgb() {
-            dst[i + 0] = p.r;
-            dst[i + 1] = p.g;
-            dst[i + 2] = p.b;
-            dst[i + 3] = 255;
-
-            i += tiny_skia::BYTES_PER_PIXEL;
-        }
-    }
-
-    fn rgba_to_pixmap(data: &[u8], pixmap: &mut tiny_skia::Pixmap) {
-        use rgb::FromSlice;
-
-        let mut i = 0;
-        let dst = pixmap.data_mut();
-        for p in data.as_rgba() {
-            let a = p.a as f64 / 255.0;
-            dst[i + 0] = (p.r as f64 * a + 0.5) as u8;
-            dst[i + 1] = (p.g as f64 * a + 0.5) as u8;
-            dst[i + 2] = (p.b as f64 * a + 0.5) as u8;
-            dst[i + 3] = p.a;
-
-            i += tiny_skia::BYTES_PER_PIXEL;
+            let mut rgb = vec![0; decoder.output_buffer_size()?];
+            decoder.read_image(&mut rgb).ok()?;
+            let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+            for px in rgb.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some(Tile {
+                data: rgba,
+                width: w,
+                height: h,
+            })
         }
     }
 
@@ -174,34 +156,47 @@ mod raster_images {
         image: &usvg::ImageKind,
         transform: tiny_skia::Transform,
         rendering_mode: usvg::ImageRendering,
-        pixmap: &mut tiny_skia::PixmapMut,
+        surface: &mut Surface<'_>,
     ) -> Option<()> {
-        let raster = decode_raster(image)?;
-
-        let rect = tiny_skia::Size::from_wh(raster.width() as f32, raster.height() as f32)?
-            .to_rect(0.0, 0.0)?;
-
-        let quality = match rendering_mode {
-            ImageRendering::OptimizeQuality => tiny_skia::FilterQuality::Bicubic,
-            ImageRendering::OptimizeSpeed => tiny_skia::FilterQuality::Nearest,
-            ImageRendering::Smooth => tiny_skia::FilterQuality::Bilinear,
-            ImageRendering::HighQuality => tiny_skia::FilterQuality::Bicubic,
-            ImageRendering::CrispEdges => tiny_skia::FilterQuality::Nearest,
-            ImageRendering::Pixelated => tiny_skia::FilterQuality::Nearest,
+        let tile = decode_raster(image)?;
+        let mut sampling = match rendering_mode {
+            ImageRendering::OptimizeQuality | ImageRendering::HighQuality => Sampling::Bicubic,
+            ImageRendering::Smooth => Sampling::Bilinear,
+            ImageRendering::OptimizeSpeed
+            | ImageRendering::CrispEdges
+            | ImageRendering::Pixelated => Sampling::Nearest,
         };
 
-        let pattern = tiny_skia::Pattern::new(
-            raster.as_ref(),
-            tiny_skia::SpreadMode::Pad,
-            quality,
-            1.0,
-            tiny_skia::Transform::default(),
+        let ts = Affine::from_transform(transform);
+        let inv = ts.inverse()?;
+        let (w, h) = (f64::from(tile.width), f64::from(tile.height));
+        let rect = Subpath {
+            points: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
+            closed: true,
+        };
+        let device_rect = Subpath {
+            points: rect.points.iter().map(|&p| ts.apply(p.0, p.1)).collect(),
+            closed: true,
+        };
+        if crate::paint::is_translation_only(inv) {
+            sampling = Sampling::Nearest;
+        }
+        let paint = Paint::Image {
+            tile,
+            inv,
+            sampling,
+        };
+        let mut batch = risco::Batch::default();
+        fill_polygons(
+            &mut batch,
+            &[device_rect],
+            usvg::FillRule::NonZero,
+            false,
+            surface.width(),
+            surface.height(),
+            &paint,
         );
-        let mut paint = tiny_skia::Paint::default();
-        paint.shader = pattern;
-
-        pixmap.fill_rect(rect, &paint, transform, None);
-
+        surface.draw_batch(&batch);
         Some(())
     }
 }

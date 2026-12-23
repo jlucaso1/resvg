@@ -1,68 +1,94 @@
 // Copyright 2019 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use rgb::{FromSlice, RGBA8};
-
+use crate::affine::Affine;
+use crate::flatten::Subpath;
+use crate::paint::Paint;
+use crate::raster::fill_polygons;
 use crate::render::Context;
+use crate::surface::{Layer, apply_alpha_mask, apply_luminance_mask};
 
 pub fn apply(
     mask: &usvg::Mask,
     ctx: &Context,
     transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::Pixmap,
+    target: &mut Layer,
 ) {
     if mask.root().children().is_empty() {
-        pixmap.fill(tiny_skia::Color::TRANSPARENT);
+        target.surface().zero();
         return;
     }
 
-    let mut mask_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
+    let Some(mut mask_layer) = Layer::new(target.width, target.height) else {
+        return;
+    };
 
     {
-        // TODO: only when needed
-        // Mask has to be clipped by mask.region
-        let mut alpha_mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height()).unwrap();
-        alpha_mask.fill_path(
-            &tiny_skia::PathBuilder::from_rect(mask.rect().to_rect()),
-            tiny_skia::FillRule::Winding,
+        crate::render::render_nodes(mask.root(), ctx, transform, &mut mask_layer.surface());
+
+        // Clip the mask by its region rectangle.
+        let rect = mask.rect().to_rect();
+        let ts = Affine::from_transform(transform);
+        let corners = [
+            (f64::from(rect.x()), f64::from(rect.y())),
+            (f64::from(rect.right()), f64::from(rect.y())),
+            (f64::from(rect.right()), f64::from(rect.bottom())),
+            (f64::from(rect.x()), f64::from(rect.bottom())),
+        ];
+        let region = Subpath {
+            points: corners.iter().map(|&p| ts.apply(p.0, p.1)).collect(),
+            closed: true,
+        };
+        let mut region_layer = match Layer::new(target.width, target.height) {
+            Some(l) => l,
+            None => return,
+        };
+        let mut batch = risco::Batch::default();
+        fill_polygons(
+            &mut batch,
+            &[region],
+            usvg::FillRule::NonZero,
             true,
-            transform,
+            target.width,
+            target.height,
+            &Paint::Solid([255, 255, 255, 255]),
         );
-
-        crate::render::render_nodes(mask.root(), ctx, transform, &mut mask_pixmap.as_mut());
-
-        mask_pixmap.apply_mask(&alpha_mask);
+        region_layer.surface().draw_batch(&batch);
+        let alphas: Vec<u8> = region_layer.data.chunks_exact(4).map(|px| px[3]).collect();
+        apply_alpha_mask(&mut mask_layer.surface(), &alphas);
     }
 
-    if let Some(mask) = mask.mask() {
-        self::apply(mask, ctx, transform, pixmap);
+    if let Some(nested) = mask.mask() {
+        self::apply(nested, ctx, transform, target);
     }
-
-    let mask_type = match mask.kind() {
-        usvg::MaskType::Luminance => tiny_skia::MaskType::Luminance,
-        usvg::MaskType::Alpha => tiny_skia::MaskType::Alpha,
-    };
 
     if mask.kind() == usvg::MaskType::Luminance
         && mask.color_interpolation() == usvg::ColorInterpolation::LinearRGB
     {
-        into_linear_rgb(mask_pixmap.data_mut().as_rgba_mut());
+        into_linear_rgb(&mut mask_layer.data);
     }
 
-    let mask = tiny_skia::Mask::from_pixmap(mask_pixmap.as_ref(), mask_type);
-    pixmap.apply_mask(&mask);
+    match mask.kind() {
+        usvg::MaskType::Luminance => {
+            apply_luminance_mask(&mut target.surface(), &mask_layer.data);
+        }
+        usvg::MaskType::Alpha => {
+            let alphas: Vec<u8> = mask_layer.data.chunks_exact(4).map(|px| px[3]).collect();
+            apply_alpha_mask(&mut target.surface(), &alphas);
+        }
+    }
 }
 
-fn into_linear_rgb(data: &mut [RGBA8]) {
-    for p in data {
-        let a = p.a as f32 / 255.0;
-        let convert = |c: u8| {
-            let c = SRGB_TO_LINEAR_RGB_TABLE[(c as f32 / a + 0.5) as u8 as usize];
-            (c as f32 * a + 0.5) as u8
-        };
-        p.r = convert(p.r);
-        p.g = convert(p.g);
-        p.b = convert(p.b);
+fn into_linear_rgb(data: &mut [u8]) {
+    for px in data.chunks_exact_mut(4) {
+        let a = f32::from(px[3]) / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        for c in px[..3].iter_mut() {
+            let idx = (f32::from(*c) / a + 0.5) as u8 as usize;
+            *c = (f32::from(SRGB_TO_LINEAR_RGB_TABLE[idx]) * a + 0.5) as u8;
+        }
     }
 }
 
@@ -78,7 +104,7 @@ fn into_linear_rgb(data: &mut [RGBA8]) {
 const SRGB_TO_LINEAR_RGB_TABLE: &[u8; 256] = &[
     0,   0,   0,   0,   0,   0,  0,    1,   1,   1,   1,   1,   1,   1,   1,   1,
     1,   1,   2,   2,   2,   2,  2,    2,   2,   2,   3,   3,   3,   3,   3,   3,
-    4,   4,   4,   4,   4,   5,  5,    5,   5,   6,   6,   6,   6,   7,   7,   7,
+    4,   4,   4,   4,   4,   5,  5,    5,   5,  6,   6,   6,   6,   7,   7,   7,
     8,   8,   8,   8,   9,   9,  9,   10,  10,  10,  11,  11,  12,  12,  12,  13,
     13,  13,  14,  14,  15,  15,  16,  16,  17,  17,  17,  18,  18,  19,  19,  20,
     20,  21,  22,  22,  23,  23,  24,  24,  25,  25,  26,  27,  27,  28,  29,  29,

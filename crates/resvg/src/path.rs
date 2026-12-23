@@ -1,291 +1,253 @@
 // Copyright 2019 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use crate::affine::Affine;
+use crate::flatten::flatten_path;
+use crate::paint::{Paint, Spread, Stop, Tile};
+use crate::raster::fill_polygons;
 use crate::render::Context;
+use crate::stroke::{StrokeParams, stroke_to_polygons};
+use crate::surface::{Layer, Surface};
+
+const FLATTEN_TOLERANCE: f64 = 0.2;
 
 pub fn render(
     path: &usvg::Path,
-    blend_mode: tiny_skia::BlendMode,
     ctx: &Context,
     transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
+    surface: &mut Surface<'_>,
 ) {
     if !path.is_visible() {
         return;
     }
-
     if path.paint_order() == usvg::PaintOrder::FillAndStroke {
-        fill_path(path, blend_mode, ctx, transform, pixmap);
-        stroke_path(path, blend_mode, ctx, transform, pixmap);
+        let _ = fill_path(path, ctx, transform, surface);
+        let _ = stroke_path(path, ctx, transform, surface);
     } else {
-        stroke_path(path, blend_mode, ctx, transform, pixmap);
-        fill_path(path, blend_mode, ctx, transform, pixmap);
+        let _ = stroke_path(path, ctx, transform, surface);
+        let _ = fill_path(path, ctx, transform, surface);
     }
 }
 
 pub fn fill_path(
     path: &usvg::Path,
-    blend_mode: tiny_skia::BlendMode,
     ctx: &Context,
     transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
+    surface: &mut Surface<'_>,
 ) -> Option<()> {
     let fill = path.fill()?;
 
-    // Horizontal and vertical lines cannot be filled. Skip.
     if path.data().bounds().width() == 0.0 || path.data().bounds().height() == 0.0 {
         return None;
     }
 
-    let rule = match fill.rule() {
-        usvg::FillRule::NonZero => tiny_skia::FillRule::Winding,
-        usvg::FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
-    };
+    let paint = build_paint(fill.paint(), fill.opacity(), transform, ctx)?;
 
-    let pattern_pixmap;
-    let mut paint = tiny_skia::Paint::default();
-    match fill.paint() {
-        usvg::Paint::Color(c) => {
-            paint.set_color_rgba8(c.red, c.green, c.blue, fill.opacity().to_u8());
-        }
-        usvg::Paint::LinearGradient(lg) => {
-            paint.shader = convert_linear_gradient(lg, fill.opacity())?;
-        }
-        usvg::Paint::RadialGradient(rg) => {
-            paint.shader = convert_radial_gradient(rg, fill.opacity())?;
-        }
-        usvg::Paint::Pattern(pattern) => {
-            let (patt_pix, patt_ts) = render_pattern_pixmap(pattern, ctx, transform)?;
+    let ts = Affine::from_transform(transform);
+    let polys = flatten_path(path.data(), ts, FLATTEN_TOLERANCE);
+    let aa = path.rendering_mode().use_shape_antialiasing();
 
-            pattern_pixmap = patt_pix;
-            paint.shader = tiny_skia::Pattern::new(
-                pattern_pixmap.as_ref(),
-                tiny_skia::SpreadMode::Repeat,
-                tiny_skia::FilterQuality::Bicubic,
-                fill.opacity().get(),
-                patt_ts,
-            );
-        }
-    }
-    paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
-    paint.blend_mode = blend_mode;
-
-    pixmap.fill_path(path.data(), &paint, rule, transform, None);
+    let mut batch = risco::Batch::default();
+    fill_polygons(
+        &mut batch,
+        &polys,
+        fill.rule(),
+        aa,
+        surface.width(),
+        surface.height(),
+        &paint,
+    );
+    surface.draw_batch(&batch);
     Some(())
 }
 
 fn stroke_path(
     path: &usvg::Path,
-    blend_mode: tiny_skia::BlendMode,
     ctx: &Context,
     transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
+    surface: &mut Surface<'_>,
 ) -> Option<()> {
     let stroke = path.stroke()?;
-    let pattern_pixmap;
-    let mut paint = tiny_skia::Paint::default();
-    match stroke.paint() {
-        usvg::Paint::Color(c) => {
-            paint.set_color_rgba8(c.red, c.green, c.blue, stroke.opacity().to_u8());
-        }
-        usvg::Paint::LinearGradient(lg) => {
-            paint.shader = convert_linear_gradient(lg, stroke.opacity())?;
-        }
-        usvg::Paint::RadialGradient(rg) => {
-            paint.shader = convert_radial_gradient(rg, stroke.opacity())?;
-        }
-        usvg::Paint::Pattern(pattern) => {
-            let (patt_pix, patt_ts) = render_pattern_pixmap(pattern, ctx, transform)?;
+    let paint = build_paint(stroke.paint(), stroke.opacity(), transform, ctx)?;
 
-            pattern_pixmap = patt_pix;
-            paint.shader = tiny_skia::Pattern::new(
-                pattern_pixmap.as_ref(),
-                tiny_skia::SpreadMode::Repeat,
-                tiny_skia::FilterQuality::Bicubic,
-                stroke.opacity().get(),
-                patt_ts,
-            );
-        }
+    let ts = Affine::from_transform(transform);
+    let max_scale = ts.max_scale();
+    if max_scale <= 0.0 || !max_scale.is_finite() {
+        return None;
     }
-    paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
-    paint.blend_mode = blend_mode;
+    let user_polys = flatten_path(path.data(), Affine::IDENTITY, FLATTEN_TOLERANCE / max_scale);
+    let params = StrokeParams {
+        width: f64::from(stroke.width().get()),
+        cap: stroke.linecap(),
+        join: stroke.linejoin(),
+        miterlimit: f64::from(stroke.miterlimit().get()),
+        dasharray: stroke.dasharray().map(|d| d.to_vec()),
+        dashoffset: stroke.dashoffset(),
+    };
+    let outlines = stroke_to_polygons(&user_polys, &params);
+    let device_polys: Vec<crate::flatten::Subpath> = outlines
+        .into_iter()
+        .map(|mut sub| {
+            for p in sub.points.iter_mut() {
+                *p = ts.apply(p.0, p.1);
+            }
+            sub
+        })
+        .collect();
+    let aa = path.rendering_mode().use_shape_antialiasing();
 
-    pixmap.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
-
+    let mut batch = risco::Batch::default();
+    fill_polygons(
+        &mut batch,
+        &device_polys,
+        usvg::FillRule::NonZero,
+        aa,
+        surface.width(),
+        surface.height(),
+        &paint,
+    );
+    surface.draw_batch(&batch);
     Some(())
 }
 
-fn convert_linear_gradient(
-    gradient: &usvg::LinearGradient,
+fn spread_of(m: usvg::SpreadMethod) -> Spread {
+    match m {
+        usvg::SpreadMethod::Pad => Spread::Pad,
+        usvg::SpreadMethod::Reflect => Spread::Reflect,
+        usvg::SpreadMethod::Repeat => Spread::Repeat,
+    }
+}
+
+fn build_paint(
+    paint: &usvg::Paint,
     opacity: usvg::Opacity,
-) -> Option<tiny_skia::Shader<'_>> {
-    let (mode, points) = convert_base_gradient(gradient, opacity)?;
-
-    let shader = tiny_skia::LinearGradient::new(
-        (gradient.x1(), gradient.y1()).into(),
-        (gradient.x2(), gradient.y2()).into(),
-        points,
-        mode,
-        gradient.transform(),
-    )?;
-
-    Some(shader)
-}
-
-fn convert_radial_gradient(
-    gradient: &usvg::RadialGradient,
-    opacity: usvg::Opacity,
-) -> Option<tiny_skia::Shader<'_>> {
-    let (mode, points) = convert_base_gradient(gradient, opacity)?;
-
-    let shader = tiny_skia::RadialGradient::new(
-        (gradient.fx(), gradient.fy()).into(),
-        gradient.fr().get(),
-        (gradient.cx(), gradient.cy()).into(),
-        gradient.r().get(),
-        points,
-        mode,
-        gradient.transform(),
-    )?;
-
-    Some(shader)
-}
-
-fn convert_base_gradient(
-    gradient: &usvg::BaseGradient,
-    opacity: usvg::Opacity,
-) -> Option<(tiny_skia::SpreadMode, Vec<tiny_skia::GradientStop>)> {
-    let mode = match gradient.spread_method() {
-        usvg::SpreadMethod::Pad => tiny_skia::SpreadMode::Pad,
-        usvg::SpreadMethod::Reflect => tiny_skia::SpreadMode::Reflect,
-        usvg::SpreadMethod::Repeat => tiny_skia::SpreadMode::Repeat,
-    };
-
-    let mut points = Vec::with_capacity(gradient.stops().len());
-    for stop in gradient.stops() {
-        let alpha = stop.opacity() * opacity;
-        let color = tiny_skia::Color::from_rgba8(
-            stop.color().red,
-            stop.color().green,
-            stop.color().blue,
-            alpha.to_u8(),
-        );
-        points.push((stop.offset().get(), color));
-    }
-
-    if gradient.color_interpolation() == usvg::ColorInterpolation::LinearRGB {
-        points = linear_rgb_stops(&points);
-    }
-
-    let points = points
-        .into_iter()
-        .map(|(offset, color)| tiny_skia::GradientStop::new(offset, color))
-        .collect();
-
-    Some((mode, points))
-}
-
-fn linear_rgb_stops(stops: &[(f32, tiny_skia::Color)]) -> Vec<(f32, tiny_skia::Color)> {
-    const MAX_DEPTH: u8 = 8;
-    const TOLERANCE: f32 = 0.5 / 255.0;
-
-    type Rgba = [f32; 4];
-
-    fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
-        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
-    }
-
-    fn to_linear(c: Rgba) -> Rgba {
-        let f = |v: f32| {
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        [f(c[0]), f(c[1]), f(c[2]), c[3]]
-    }
-
-    fn to_srgb(c: Rgba) -> Rgba {
-        let f = |v: f32| {
-            if v <= 0.0031308 {
-                v * 12.92
-            } else {
-                1.055 * v.powf(1.0 / 2.4) - 0.055
-            }
-        };
-        [f(c[0]), f(c[1]), f(c[2]), c[3]]
-    }
-
-    fn split(
-        (a, b): (Rgba, Rgba),
-        (pos_a, pos_b): (f32, f32),
-        (t0, c0): (f32, Rgba),
-        (t1, c1): (f32, Rgba),
-        depth: u8,
-        out: &mut Vec<(f32, tiny_skia::Color)>,
-    ) {
-        let t = (t0 + t1) / 2.0;
-        let exact = to_srgb(mix(a, b, t));
-        let approx = mix(c0, c1, 0.5);
-        let close = (0..3).all(|i| (exact[i] - approx[i]).abs() <= TOLERANCE);
-        if close || depth == MAX_DEPTH {
-            return;
-        }
-
-        split((a, b), (pos_a, pos_b), (t0, c0), (t, exact), depth + 1, out);
-        if let Some(color) = tiny_skia::Color::from_rgba(exact[0], exact[1], exact[2], exact[3]) {
-            out.push((pos_a + (pos_b - pos_a) * t, color));
-        }
-        split((a, b), (pos_a, pos_b), (t, exact), (t1, c1), depth + 1, out);
-    }
-
-    let rgba = |c: tiny_skia::Color| [c.red(), c.green(), c.blue(), c.alpha()];
-
-    let mut out = Vec::with_capacity(stops.len());
-    for pair in stops.windows(2) {
-        let (c0, c1) = (rgba(pair[0].1), rgba(pair[1].1));
-        let positions = (pair[0].0, pair[1].0);
-        out.push(pair[0]);
-        if positions.0 < positions.1 {
-            let colors = (to_linear(c0), to_linear(c1));
-            split(colors, positions, (0.0, c0), (1.0, c1), 0, &mut out);
-        }
-    }
-    out.extend(stops.last());
-    out
-}
-
-fn render_pattern_pixmap(
-    pattern: &usvg::Pattern,
-    ctx: &Context,
     transform: tiny_skia::Transform,
-) -> Option<(tiny_skia::Pixmap, tiny_skia::Transform)> {
-    let (sx, sy) = {
-        let ts2 = transform.pre_concat(pattern.transform());
-        ts2.get_scale()
-    };
+    ctx: &Context,
+) -> Option<Paint> {
+    match paint {
+        usvg::Paint::Color(c) => Some(Paint::Solid([c.red, c.green, c.blue, opacity.to_u8()])),
+        usvg::Paint::LinearGradient(lg) => {
+            let stops = gradient_stops(lg, opacity);
+            let inv = device_to_gradient_inv(transform, lg.transform())?;
+            Some(Paint::Linear {
+                stops,
+                spread: spread_of(lg.spread_method()),
+                linear_rgb: lg.color_interpolation() == usvg::ColorInterpolation::LinearRGB,
+                inv,
+                x1: f64::from(lg.x1()),
+                y1: f64::from(lg.y1()),
+                x2: f64::from(lg.x2()),
+                y2: f64::from(lg.y2()),
+            })
+        }
+        usvg::Paint::RadialGradient(rg) => {
+            let stops = gradient_stops(rg, opacity);
+            let inv = device_to_gradient_inv(transform, rg.transform())?;
+            Some(Paint::Radial {
+                stops,
+                spread: spread_of(rg.spread_method()),
+                linear_rgb: rg.color_interpolation() == usvg::ColorInterpolation::LinearRGB,
+                inv,
+                cx: f64::from(rg.cx()),
+                cy: f64::from(rg.cy()),
+                r: f64::from(rg.r().get()),
+                fx: f64::from(rg.fx()),
+                fy: f64::from(rg.fy()),
+                fr: f64::from(rg.fr().get()),
+            })
+        }
+        usvg::Paint::Pattern(pattern) => {
+            let (tile, inv) = render_pattern_tile(pattern, transform, ctx)?;
+            let sampling = if crate::paint::is_translation_only(inv) {
+                crate::paint::Sampling::Nearest
+            } else {
+                crate::paint::Sampling::Bicubic
+            };
+            Some(Paint::Pattern {
+                tile,
+                inv,
+                opacity: f64::from(opacity.get()),
+                sampling,
+            })
+        }
+    }
+}
+
+fn gradient_stops(gradient: &usvg::BaseGradient, opacity: usvg::Opacity) -> Vec<Stop> {
+    gradient
+        .stops()
+        .iter()
+        .map(|stop| {
+            let alpha = stop.opacity() * opacity;
+            let c = stop.color();
+            Stop {
+                offset: f64::from(stop.offset().get()),
+                color: [c.red, c.green, c.blue, alpha.to_u8()],
+            }
+        })
+        .collect()
+}
+
+/// Inverse map from device points to gradient user space:
+/// the inverse of `node transform * gradient transform`.
+fn device_to_gradient_inv(
+    node_ts: tiny_skia::Transform,
+    grad_ts: usvg::Transform,
+) -> Option<Affine> {
+    let node = Affine::from_transform(node_ts);
+    let grad = Affine::from_transform(grad_ts);
+    let combined = node.concat(grad);
+    combined.inverse()
+}
+
+fn render_pattern_tile(
+    pattern: &usvg::Pattern,
+    transform: tiny_skia::Transform,
+    ctx: &Context,
+) -> Option<(Tile, Affine)> {
+    let ts2 = transform.pre_concat(pattern.transform());
+    let (sx, sy) = ts2.get_scale();
 
     let rect = pattern.rect();
-    let img_size = tiny_skia::IntSize::from_wh(
-        (rect.width() * sx).round() as u32,
-        (rect.height() * sy).round() as u32,
-    )?;
-    let mut pixmap = tiny_skia::Pixmap::new(img_size.width(), img_size.height())?;
+    let img_w = (rect.width() * sx).round() as u32;
+    let img_h = (rect.height() * sy).round() as u32;
+    if img_w == 0 || img_h == 0 {
+        return None;
+    }
+    let mut layer = Layer::new(img_w, img_h)?;
 
-    let sx = img_size.width() as f32 / rect.width();
-    let sy = img_size.height() as f32 / rect.height();
-    let transform = tiny_skia::Transform::from_scale(sx, sy);
-    let ctx = Context {
+    let tile_sx = f64::from(img_w) / f64::from(rect.width());
+    let tile_sy = f64::from(img_h) / f64::from(rect.height());
+    let content_ts = tiny_skia::Transform::from_scale(tile_sx as f32, tile_sy as f32);
+    let tile_ctx = Context {
         max_bbox: ctx.max_bbox,
-        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?,
+        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, img_w, img_h)?,
     };
-    crate::render::render_nodes(pattern.root(), &ctx, transform, &mut pixmap.as_mut());
+    crate::render::render_nodes(pattern.root(), &tile_ctx, content_ts, &mut layer.surface());
 
-    let mut ts = tiny_skia::Transform::default();
-    ts = ts.pre_concat(pattern.transform());
-    ts = ts.pre_translate(rect.x(), rect.y());
-    ts = ts.pre_scale(1.0 / sx, 1.0 / sy);
+    let tile = Tile::from_premultiplied(&layer.data, img_w, img_h);
 
-    Some((pixmap, ts))
+    // Device to tile pixels: inv(node) then inv(pattern transform)
+    // then subtract the pattern rect origin, then scale to tile
+    // pixels.
+    let node_inv = Affine::from_transform(transform).inverse()?;
+    let patt_inv = Affine::from_transform(pattern.transform()).inverse()?;
+    let shift = Affine {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: -f64::from(rect.x()),
+        f: -f64::from(rect.y()),
+    };
+    let scale = Affine {
+        a: tile_sx,
+        b: 0.0,
+        c: 0.0,
+        d: tile_sy,
+        e: 0.0,
+        f: 0.0,
+    };
+    let inv = scale.concat(shift).concat(patt_inv).concat(node_inv);
+    Some((tile, inv))
 }

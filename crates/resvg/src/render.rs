@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::OptionLog;
+use crate::affine::Affine;
+use crate::surface::{Layer, Surface, composite_transformed};
 
 pub struct Context {
     pub max_bbox: tiny_skia::IntRect,
@@ -13,10 +15,10 @@ pub fn render_nodes(
     parent: &usvg::Group,
     ctx: &Context,
     transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
+    surface: &mut Surface<'_>,
 ) {
     for node in parent.children() {
-        render_node(node, ctx, transform, pixmap);
+        render_node(node, ctx, transform, surface);
     }
 }
 
@@ -24,26 +26,20 @@ pub fn render_node(
     node: &usvg::Node,
     ctx: &Context,
     transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
+    surface: &mut Surface<'_>,
 ) {
     match node {
         usvg::Node::Group(group) => {
-            render_group(group, ctx, transform, pixmap);
+            render_group(group, ctx, transform, surface);
         }
         usvg::Node::Path(path) => {
-            crate::path::render(
-                path,
-                tiny_skia::BlendMode::SourceOver,
-                ctx,
-                transform,
-                pixmap,
-            );
+            crate::path::render(path, ctx, transform, surface);
         }
         usvg::Node::Image(image) => {
-            crate::image::render(image, transform, pixmap);
+            crate::image::render(image, transform, surface);
         }
         usvg::Node::Text(text) => {
-            render_group(text.flattened(), ctx, transform, pixmap);
+            render_group(text.flattened(), ctx, transform, surface);
         }
     }
 }
@@ -52,12 +48,12 @@ fn render_group(
     group: &usvg::Group,
     ctx: &Context,
     transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
+    surface: &mut Surface<'_>,
 ) -> Option<()> {
     let transform = transform.pre_concat(group.transform());
 
     if !group.should_isolate() {
-        render_nodes(group, ctx, transform, pixmap);
+        render_nodes(group, ctx, transform, surface);
         return Some(());
     }
 
@@ -83,20 +79,15 @@ fn render_group(
     };
     let (layer, ibbox) = render_layer(group, &layer_ctx, inv_rest.pre_concat(transform))?;
 
-    let paint = tiny_skia::Paint {
-        shader: tiny_skia::Pattern::new(
-            layer.as_ref(),
-            tiny_skia::SpreadMode::Pad,
-            tiny_skia::FilterQuality::Bilinear,
-            group.opacity().get(),
-            tiny_skia::Transform::from_translate(ibbox.x() as f32, ibbox.y() as f32),
-        ),
-        blend_mode: convert_blend_mode(group.blend_mode()),
-        anti_alias: true,
-        ..tiny_skia::Paint::default()
-    };
-    let path = tiny_skia::PathBuilder::from_rect(ibbox.to_rect());
-    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, rest, None);
+    composite_transformed(
+        surface,
+        &layer,
+        ibbox.x(),
+        ibbox.y(),
+        Affine::from_transform(rest),
+        f64::from(group.opacity().get()),
+        group.blend_mode(),
+    );
 
     Some(())
 }
@@ -106,12 +97,10 @@ fn render_layer(
     group: &usvg::Group,
     ctx: &Context,
     transform: tiny_skia::Transform,
-) -> Option<(tiny_skia::Pixmap, tiny_skia::IntRect)> {
+) -> Option<(Layer, tiny_skia::IntRect)> {
     let bbox = group.layer_bounding_box()?.transform(transform)?;
 
     let mut ibbox = if group.filters().is_empty() {
-        // Convert group bbox into an integer one, expanding each side outwards by 2px
-        // to make sure that anti-aliased pixels would not be clipped.
         tiny_skia::IntRect::from_xywh(
             (bbox.x().floor() as i32).checked_sub(2)?,
             (bbox.y().floor() as i32).checked_sub(2)?,
@@ -119,35 +108,24 @@ fn render_layer(
             (bbox.height().ceil() as u32).checked_add(4)?,
         )?
     } else {
-        // The bounding box for groups with filters is special and should not be expanded by 2px,
-        // because it's already acting as a clipping region.
         let bbox = tiny_skia::IntRect::from_xywh(
             bbox.x().floor() as i32,
             bbox.y().floor() as i32,
             bbox.width().ceil().max(1.0) as u32,
             bbox.height().ceil().max(1.0) as u32,
         )?;
-        // Make sure our filter region is not bigger than 4x the canvas size.
-        // This is required mainly to prevent huge filter regions that would tank the performance.
-        // It should not affect the final result in any way.
         crate::geom::fit_to_rect(bbox, ctx.max_bbox)?
     };
 
-    // Without filters, every pixel of the layer only affects the same pixel of the target,
-    // so the parts that don't contribute to the final image can be skipped.
     if group.filters().is_empty() {
         ibbox = crate::geom::fit_to_rect(ibbox, ctx.needed_bbox)?;
     }
 
     let shift_ts = {
-        // Original shift.
         let mut dx = bbox.x();
         let mut dy = bbox.y();
-
-        // Account for subpixel positioned layers.
         dx -= bbox.x() - ibbox.x() as f32;
         dy -= bbox.y() - ibbox.y() as f32;
-
         tiny_skia::Transform::from_translate(-dx, -dy)
     };
 
@@ -157,48 +135,26 @@ fn render_layer(
         needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())?,
     };
 
-    let mut sub_pixmap = tiny_skia::Pixmap::new(ibbox.width(), ibbox.height())
+    let mut layer = Layer::new(ibbox.width(), ibbox.height())
         .log_none(|| log::warn!("Failed to allocate a group layer for: {:?}.", ibbox))?;
 
-    render_nodes(group, ctx, transform, &mut sub_pixmap.as_mut());
+    render_nodes(group, ctx, transform, &mut layer.surface());
 
     if !group.filters().is_empty() {
         for filter in group.filters() {
-            crate::filter::apply(filter, transform, &mut sub_pixmap);
+            crate::filter::apply(filter, transform, &mut layer);
         }
     }
 
     if let Some(clip_path) = group.clip_path() {
-        crate::clip::apply(clip_path, transform, &mut sub_pixmap);
+        crate::clip::apply(clip_path, transform, &mut layer.surface());
     }
 
     if let Some(mask) = group.mask() {
-        crate::mask::apply(mask, ctx, transform, &mut sub_pixmap);
+        crate::mask::apply(mask, ctx, transform, &mut layer);
     }
 
-    Some((sub_pixmap, ibbox))
-}
-
-pub fn convert_blend_mode(mode: usvg::BlendMode) -> tiny_skia::BlendMode {
-    match mode {
-        usvg::BlendMode::Normal => tiny_skia::BlendMode::SourceOver,
-        usvg::BlendMode::Multiply => tiny_skia::BlendMode::Multiply,
-        usvg::BlendMode::Screen => tiny_skia::BlendMode::Screen,
-        usvg::BlendMode::Overlay => tiny_skia::BlendMode::Overlay,
-        usvg::BlendMode::Darken => tiny_skia::BlendMode::Darken,
-        usvg::BlendMode::Lighten => tiny_skia::BlendMode::Lighten,
-        usvg::BlendMode::ColorDodge => tiny_skia::BlendMode::ColorDodge,
-        usvg::BlendMode::ColorBurn => tiny_skia::BlendMode::ColorBurn,
-        usvg::BlendMode::HardLight => tiny_skia::BlendMode::HardLight,
-        usvg::BlendMode::SoftLight => tiny_skia::BlendMode::SoftLight,
-        usvg::BlendMode::Difference => tiny_skia::BlendMode::Difference,
-        usvg::BlendMode::Exclusion => tiny_skia::BlendMode::Exclusion,
-        usvg::BlendMode::Hue => tiny_skia::BlendMode::Hue,
-        usvg::BlendMode::Saturation => tiny_skia::BlendMode::Saturation,
-        usvg::BlendMode::Color => tiny_skia::BlendMode::Color,
-        usvg::BlendMode::Luminosity => tiny_skia::BlendMode::Luminosity,
-        usvg::BlendMode::PlusLighter => tiny_skia::BlendMode::Plus,
-    }
+    Some((layer, ibbox))
 }
 
 #[cfg(test)]

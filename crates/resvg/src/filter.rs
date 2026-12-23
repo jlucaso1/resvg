@@ -4,16 +4,14 @@
 use filtra::cpu;
 use filtra::types as ft;
 
-pub fn apply(
-    filter: &usvg::filter::Filter,
-    ts: tiny_skia::Transform,
-    source: &mut tiny_skia::Pixmap,
-) {
+use crate::surface::{Layer, Surface};
+
+pub fn apply(filter: &usvg::filter::Filter, ts: tiny_skia::Transform, layer: &mut Layer) {
     let (sx, sy) = ts.get_scale();
     let transform = filtra::Transform::new(sx, sy, ts.tx, ts.ty);
 
-    let (width, height) = (source.width(), source.height());
-    let pixmap = cpu::PixmapMut::from_data(source.data_mut(), width, height);
+    let (width, height) = (layer.width, layer.height);
+    let pixmap = cpu::PixmapMut::from_data(&mut layer.data, width, height);
     let mut pool = cpu::BufferPool::new(0);
     filtra::apply(
         filter,
@@ -34,9 +32,11 @@ fn render_image(
     data: &mut [u8],
 ) {
     let (width, height) = (rect.width(), rect.height());
-    let Some(mut target) = tiny_skia::PixmapMut::from_bytes(data, width, height) else {
+    if width == 0 || height == 0 || data.len() < (width as usize) * (height as usize) * 4 {
         return;
-    };
+    }
+
+    let mut target = Surface::new(data, width, height);
 
     // usvg places the content relative to the top-left corner of the subregion.
     let ts = tiny_skia::Transform::from_row(
