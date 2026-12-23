@@ -700,7 +700,7 @@ on this file, so no cache landed in this scope.
 
 Callgrind Ir totals come from single renders of
 `text-heavy-real.svg` with the bundled fonts. Ir does not depend on
-machine load. The fork commits in order are `08ba82e5` (no discarded
+machine load. The fork commits in order are the edge-copy commit (no discarded
 Edge vec or intersection copy), `c1d0bf82` (active edges stay sorted
 across subrows) and `eb28641b` (counting sort on activation subrow).
 The counting sort commit was measured on its parent tree before the
@@ -711,7 +711,7 @@ head at `03275f26` include sibling commits named in the main README.
 |---|---|
 | upstream `d08bae06` | 460,755,443 |
 | fork `9a79c953` | 482,061,081 |
-| fork `08ba82e5` | 476,496,737 |
+| fork edge-copy commit | 476,496,737 |
 | fork `c1d0bf82` | 468,675,991 |
 | fork counting sort tree | 464,740,627 |
 | fork `eb28641b` | 463,769,108 |

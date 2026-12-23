@@ -425,7 +425,7 @@ upstream PNGs are byte-identical on the file.
 Callgrind Ir on one render of the real file counts 460,755,443
 instructions for upstream at `d08bae06`. The fork at `9a79c953`
 counts 482,061,081. Three commits from this front cut the scan
-conversion work between those points. Commit `08ba82e5` stops building
+conversion work between those points. The edge-copy commit stops building
 the f64 Edge vec that supersampled and center fills discarded, and
 passes the sorted intersections to the span loop without a copy. It
 counts 476,496,737 Ir. Commit `c1d0bf82` keeps the supersampled active
