@@ -43,7 +43,7 @@ Pass the bundled test fonts to both binaries so the glyphs render on
 any machine:
 
 ```sh
---cli-arg --skip-system-fonts --cli-arg --use-fonts-dir --cli-arg crates/resvg/tests/fonts
+--cli-arg=--skip-system-fonts --cli-arg=--use-fonts-dir --cli-arg=crates/resvg/tests/fonts
 ```
 
 `bench.py` records the CLI args in its results file.

@@ -207,7 +207,7 @@ def main() -> int:
         "--cli-arg",
         action="append",
         default=[],
-        help="extra argument passed to both binaries before the input path; repeatable",
+        help="extra argument passed to both binaries before the input path; repeatable; write --cli-arg=VALUE when VALUE starts with --",
     )
     args = ap.parse_args()
 
