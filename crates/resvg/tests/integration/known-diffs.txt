@@ -42,10 +42,7 @@ tests/painting/mix-blend-mode/hue
 tests/painting/mix-blend-mode/opacity-on-element
 tests/painting/mix-blend-mode/saturation
 tests/painting/shape-rendering/crispEdges-on-circle
-tests/painting/shape-rendering/inheritance
-tests/painting/shape-rendering/on-horizontal-line
 tests/painting/shape-rendering/optimizeSpeed-on-circle
-tests/painting/shape-rendering/path-with-marker
 tests/painting/stroke-linejoin/arcs
 tests/painting/stroke-linejoin/bevel
 tests/painting/stroke-linejoin/miter
