@@ -51,15 +51,29 @@ static GLOBAL_FONTS: Lazy<usvg::FontdbResolver> = Lazy::new(|| {
 
 /// Tests recorded as differing from the tiny-skia reference
 /// images under the risco backend. One `tests/...` name per line.
+///
+/// The list is a gate in both directions in normal mode: a
+/// listed test that starts failing is forgiven, a listed test
+/// that starts passing fails until its entry is removed, and
+/// an unlisted test that starts failing fails. Strict mode
+/// (`RESVG_STRICT_DIFFS=1`) ignores the list entirely.
 fn known_diffs() -> &'static std::collections::HashSet<String> {
     static KNOWN: std::sync::OnceLock<std::collections::HashSet<String>> =
         std::sync::OnceLock::new();
     KNOWN.get_or_init(|| {
-        include_str!("known-diffs.txt")
+        let set: std::collections::HashSet<String> = include_str!("known-diffs.txt")
             .lines()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
-            .collect()
+            .collect();
+        for entry in &set {
+            let svg = format!("tests/{entry}.svg");
+            assert!(
+                std::path::Path::new(&svg).exists(),
+                "known-diffs entry names a missing test: {entry}"
+            );
+        }
+        set
     })
 }
 
@@ -191,6 +205,12 @@ pub fn render_inner(name: &str, test_mode: TestMode) -> usize {
                 pixel_diff
             }
         }
+    } else if std::env::var("RESVG_STRICT_DIFFS").is_err() && known_diffs().contains(name) {
+        // The test passes strict now. Fail until the stale
+        // entry is removed, so known-diffs.txt cannot drift
+        // from the measured strict failure set.
+        eprintln!("known-diff entry now passes strict: {name}");
+        1
     } else {
         0
     }
