@@ -41,8 +41,6 @@ tests/painting/mix-blend-mode/color
 tests/painting/mix-blend-mode/hue
 tests/painting/mix-blend-mode/opacity-on-element
 tests/painting/mix-blend-mode/saturation
-tests/painting/shape-rendering/crispEdges-on-circle
-tests/painting/shape-rendering/optimizeSpeed-on-circle
 tests/painting/stroke-linejoin/arcs
 tests/painting/stroke-linejoin/bevel
 tests/painting/stroke-linejoin/miter
@@ -73,7 +71,5 @@ tests/structure/use/xlink-to-svg-element-with-width-height-on-use
 tests/text/color-font/mixed-text-rtl
 tests/text/direction/rtl
 tests/text/direction/rtl-with-vertical-writing-mode
-tests/text/text-rendering/optimizeSpeed
-tests/text/text-rendering/with-underline
 tests/text/textPath/dy-with-tiny-coordinates
 tests/text/tspan/nested-rotate
