@@ -391,6 +391,9 @@ pub fn composite_transformed(
         );
         return;
     }
+    if layer.width == 0 || layer.height == 0 {
+        return;
+    }
     let Some(inv) = rest.inverse() else {
         return;
     };
@@ -421,7 +424,7 @@ pub fn composite_transformed(
         return;
     }
     let sample = |lx: f64, ly: f64| -> [f64; 4] {
-        // Bilinear over premultiplied texels, transparent outside.
+        // Bilinear over premultiplied texels, clamped at the edges.
         let u = lx - 0.5;
         let v = ly - 0.5;
         let x0 = u.floor();
@@ -429,9 +432,10 @@ pub fn composite_transformed(
         let fx = u - x0;
         let fy = v - y0;
         let texel = |tx: i64, ty: i64| -> [f64; 4] {
-            if tx < 0 || ty < 0 || tx >= i64::from(layer.width) || ty >= i64::from(layer.height) {
-                return [0.0; 4];
-            }
+            // Pad spread, as in the old backend layer shader:
+            // samples outside the layer clamp to the edge texel.
+            let tx = tx.clamp(0, i64::from(layer.width) - 1);
+            let ty = ty.clamp(0, i64::from(layer.height) - 1);
             let i = ((ty * i64::from(layer.width) + tx) * 4) as usize;
             [
                 f64::from(layer.data[i]),
@@ -475,9 +479,6 @@ pub fn composite_transformed(
         for x in x0..x1 {
             let (rx, ry) = inv.apply(f64::from(x) + 0.5, f64::from(y) + 0.5);
             let (lx, ly) = (rx - f64::from(layer_x), ry - f64::from(layer_y));
-            if lx < 0.0 || ly < 0.0 || lx > f64::from(layer.width) || ly > f64::from(layer.height) {
-                continue;
-            }
             let cov = coverage_at(x, y);
             if cov <= 0.0 {
                 continue;
