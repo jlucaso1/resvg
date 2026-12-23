@@ -609,6 +609,105 @@ fn fill_supersampled<S: FillSink>(
     }
 }
 
+/// Non-antialiased scan conversion matching the old backend
+/// walk: edges quantized to 1/64 pixel, walked per pixel row
+/// at row centres with FDot16 slopes, span ends rounded to
+/// the nearest pixel.
+fn fill_center<S: FillSink>(
+    sink: &mut S,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    col0: i32,
+    col1: i32,
+    row0: i32,
+    row1: i32,
+) {
+    struct CSeg {
+        top: i32,
+        bottom: i32,
+        slope: i64,
+        x_top: i64,
+        delta: i32,
+    }
+    let mut segs: Vec<CSeg> = Vec::new();
+    for sub in polys {
+        let pts = &sub.points;
+        if pts.len() < 2 {
+            continue;
+        }
+        let n = pts.len();
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+                continue;
+            }
+            let mut x0 = (a.0 * 64.0) as i32;
+            let mut y0 = (a.1 * 64.0) as i32;
+            let mut x1 = (b.0 * 64.0) as i32;
+            let mut y1 = (b.1 * 64.0) as i32;
+            if (x0, y0) == (x1, y1) || y0 == y1 {
+                continue;
+            }
+            let delta = if y1 > y0 { 1 } else { -1 };
+            if delta < 0 {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+            }
+            let top = (y0 + 32) >> 6;
+            let bottom = (y1 + 32) >> 6;
+            if top == bottom {
+                continue;
+            }
+            let slope = ((i64::from(x1 - x0)) << 16) / i64::from(y1 - y0);
+            let dy_adj = i64::from((top << 6) + 32 - y0);
+            let x_top = (i64::from(x0) + ((slope * dy_adj) >> 16)) << 10;
+            segs.push(CSeg {
+                top,
+                bottom,
+                slope,
+                x_top,
+                delta,
+            });
+        }
+    }
+    if segs.is_empty() {
+        return;
+    }
+
+    let x_at = |seg: &CSeg, row: i32| seg.x_top + seg.slope * i64::from(row - seg.top);
+    let round_px = |x: i64| ((x + 32768) >> 16) as i32;
+
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    order.sort_by_key(|&i| segs[i].top);
+    let mut active: Vec<usize> = Vec::new();
+    let mut next = 0usize;
+    let mut inters: Vec<(i64, i32, usize)> = Vec::new();
+
+    for row in row0..row1 {
+        while next < order.len() && segs[order[next]].top <= row {
+            active.push(order[next]);
+            next += 1;
+        }
+        active.retain(|&i| segs[i].bottom > row);
+        if active.is_empty() {
+            continue;
+        }
+        inters.clear();
+        for &i in &active {
+            inters.push((x_at(&segs[i], row), segs[i].delta, i));
+        }
+        inters.sort_by_key(|&(x, _, _)| x);
+        for (li, ri) in spans(&inters, rule) {
+            let px0 = round_px(x_at(&segs[li], row)).max(col0);
+            let px1 = round_px(x_at(&segs[ri], row)).min(col1);
+            if px1 > px0 {
+                sink.span(px0, px1, row);
+            }
+        }
+    }
+}
+
 /// Fill flattened polygons into a risco batch.
 ///
 /// With `aa`, coverage follows the tiny-skia scan converter. The
@@ -811,6 +910,10 @@ fn sweep<S: FillSink>(
         fill_supersampled(sink, polys, rule, col0, col1, row0, row1);
         return;
     }
+    if mode == FillMode::Center {
+        fill_center(sink, polys, rule, col0, col1, row0, row1);
+        return;
+    }
     let cols = (col1 - col0) as usize;
 
     // Bucket edges by their first row, then sweep.
@@ -836,29 +939,6 @@ fn sweep<S: FillSink>(
         }
         let ry0 = f64::from(row);
         let ry1 = ry0 + 1.0;
-
-        if mode == FillMode::Center {
-            let ym = ry0 + 0.5;
-            inters.clear();
-            for &i in &active {
-                let e = &edges[i];
-                if ym >= e.ymin && ym < e.ymax {
-                    inters.push((e.x_at(ym), e.delta, i));
-                }
-            }
-            inters.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            for (sx, ex) in spans(&inters, rule) {
-                let xa = edges[sx].x_at(ym);
-                let xb = edges[ex].x_at(ym);
-                let (lo, hi) = if xa <= xb { (xa, xb) } else { (xb, xa) };
-                let px0 = ((lo - 0.5).ceil() as i32).max(col0);
-                let px1 = ((hi - 0.5).ceil() as i32).min(col1);
-                if px1 > px0 {
-                    sink.span(px0, px1, row);
-                }
-            }
-            continue;
-        }
 
         crit.clear();
         crit.push(ry0);
@@ -956,7 +1036,7 @@ fn sweep<S: FillSink>(
 }
 
 /// Pair sorted intersections into spans. Returns edge index pairs.
-fn spans(inters: &[(f64, i32, usize)], rule: usvg::FillRule) -> Vec<(usize, usize)> {
+fn spans<T>(inters: &[(T, i32, usize)], rule: usvg::FillRule) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     match rule {
         usvg::FillRule::NonZero => {
