@@ -10,11 +10,14 @@ Raw measurement files live in `bench/results/`.
 
 - Raster drawing goes to risco. Shapes, fills, strokes, gradients, patterns,
   images, clips and masks are drawn into a risco RGBA surface.
-- Paths are flattened and filled with exact per-pixel coverage. Strokes become
-  outlines built in the `resvg` crate.
-- Gradients are sampled as generic paints at the emitted vertices. Patterns
-  and images sample the paint at each covered pixel centre and blend into the
-  target bytes, so no per-pixel geometry is built for large fills.
+- Fills use the tiny-skia 4 by 4 supersampling scan converter. Curves are
+  subdivided with the tiny-skia forward-difference method and truncated to
+  1/256 pixel. Strokes become outlines built in the `resvg` crate, and
+  strokes at most one device pixel wide use exact area coverage.
+- Gradient fills emit one quad per pixel and sample the paint at the pixel
+  centre. Patterns and images sample the paint at each covered pixel centre
+  and blend into the target bytes, so no per-pixel geometry is built for
+  large fills.
 - Group opacity, blend modes, clip paths and masks composite as passes over
   risco surfaces. Filters run through filtra on layer buffers, with filter
   content rendered through the same risco path.
@@ -51,20 +54,21 @@ Run `resvg --help` for all options.
 
 Known gaps:
 
-- Most anti-aliased edge pixels differ from tiny-skia by small coverage
-  amounts. The visual suite numbers below record this instead of hiding it.
-- Gradient fills emit chunked quads into one batch per path fill (8 pixels
-  per quad for linear gradients, 4 for radial gradients). Pattern and image
-  fills no longer emit per-pixel quads. On the gradient-filter corpus file
-  the fork peak RSS fell from 109,604 KiB to 33,740 KiB. See the sampled
-  fill subsection under the comparison table for the paired measurement.
+- Curved stroke outlines differ from tiny-skia. The fork strokes flattened
+  polylines, while tiny-skia strokes the curves and fills the outline
+  curves. Semi-transparent gradient pixels can also differ by one
+  premultiplied step. The visual suite numbers below record the remaining
+  differences instead of hiding them.
+- Pattern and image fills no longer emit per-pixel quads. On the
+  gradient-filter corpus file the fork peak RSS fell from 109,604 KiB to
+  33,740 KiB. See the sampled fill subsection under the comparison table
+  for the paired measurement.
 - Blending with Hue, Saturation, Color, Luminosity or PlusLighter uses
   local W3C compositing over the layer. Risco batch blend modes cover the
   separable modes only.
 - Masked pixels at very low alpha can differ by one premultiplied step.
   The suite compares after demultiplication, so a one-step premultiplied
   difference can look large in straight channels.
-- Miter-clip joins fall back to bevel past the miter limit.
 
 ## Comparison with upstream
 
@@ -86,7 +90,7 @@ lock tool was in the agent tool catalog on 2026-12-23.
 | Binary size, stripped | 3,937,992 bytes at `d08bae06` | 4,069,032 bytes at `13e4834a` |
 | Median wall time, corpus total | 1218.6 ms | 2562.7 ms |
 | Peak RSS, highest value over the corpus | 30,292 KiB | 52,300 KiB at `21c1317e` |
-| Visual suite passes, cargo run | 1859 passed, 0 failed | 770 passed, 1089 failed strict |
+| Visual suite passes, cargo run | 1859 passed, 0 failed | 1388 passed, 471 failed strict at `9ba14cf5` |
 
 The wall time row sums the per-file medians in
 `bench/results/2026-12-23-risco-ab/summary.md`.
@@ -164,8 +168,9 @@ run. The before value ranged from 109,524 KiB to 109,604 KiB across
 runs. Upstream on the same file measured 16,332 KiB in the A/B corpus
 run above.
 
-Strict fidelity did not change. `RESVG_STRICT_DIFFS=1 cargo test
---release --test integration` gave 770 passed and 1089 failed of 1859
+For that change alone, strict fidelity did not change.
+`RESVG_STRICT_DIFFS=1 cargo test --release --test integration` gave 770
+passed and 1089 failed of 1859
 tests at both commits. Renders of 147 pattern, image and
 objectBoundingBox suite inputs at width 300 through the CLI are
 byte-identical before and after the change.
@@ -207,35 +212,50 @@ RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 RESVG_DIFFSTAT=1 RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 ```
 
-Strict result at the time of writing is 770 passed and 1089 failed out of
-1859 tests. Per category, strict pass counts are:
+Strict result at commit `9ba14cf5` is 1388 passed and 471 failed out of
+1859 tests. The counts came from a full strict run on 2026-12-23 with the
+command above. No `t3-lock` binary was on PATH, so the run was unlocked.
+The counts are deterministic test outcomes and do not depend on timing.
+Per category, strict pass counts are:
 
 | category | passed | failed | total |
 |---|---|---|---|
-| filters | 291 | 127 | 418 |
-| masking | 44 | 68 | 112 |
-| paint-servers | 97 | 74 | 171 |
-| painting | 123 | 203 | 326 |
-| shapes | 45 | 88 | 133 |
-| structure | 154 | 114 | 268 |
-| text | 10 | 406 | 416 |
+| filters | 365 | 53 | 418 |
+| masking | 84 | 28 | 112 |
+| paint-servers | 128 | 43 | 171 |
+| painting | 201 | 125 | 326 |
+| shapes | 103 | 30 | 133 |
+| structure | 204 | 64 | 268 |
+| text | 294 | 122 | 416 |
 
-The remaining 15 tests live in the extra test file. Six of them pass strict.
-Among the 1089 failing tests, the mean of the per-test mean channel
-differences is 0.357 and the median is 0.187. In 945 failing tests the
-mean difference is at most 0.5. In 1062 it is at most 2. Text is the
-weakest category by pass count and one of the smallest by mean
-difference, at 0.197. Masking has the largest mean differences, led by
-recursive mask cases.
+The remaining 15 tests live in the extra test file. Nine of them pass strict.
+Among the 471 failing tests, the mean of the per-test mean channel
+differences is 0.260 and the median is 0.066. In 425 failing tests the
+mean difference is at most 0.5. In 459 it is at most 2. Masking has the
+largest mean differences, at 1.267. Text has the smallest, at 0.071.
 
-One small example. A 300 by 300 SVG with a rectangle, a circle, a
-translucent triangle and a stroked line renders to a PNG with sha256
+The fidelity work raised the strict pass count from 770 at `feb931ab` to
+1388 at `9ba14cf5` in these commits. Supersampled coverage matching the
+tiny-skia scan converter took the count to 914. Per-pixel sampling for
+nonlinear gradients took it to 942, and centre sampling for those
+gradients took it to 1001. Exact area coverage for hairline strokes took
+it to 1009. Tiny-skia curve subdivision for fills took it to 1364.
+Centre sampling for linear gradients took it to 1388. A miter-clip join
+fix left the count at 1388 and reduced the diff pixels in the miter-clip
+test from 504 to 420. The supersampling commit gained 159 tests and lost
+15. Eight of the losses were hairline crosshair strokes and a later
+commit recovered them. The other losses were pattern tests with
+objectBoundingBox units, each differing in 8 pixels by at most 2 steps.
+
+One small example from the earlier fork at commit `13e4834a`. A 300 by
+300 SVG with a rectangle, a circle, a translucent triangle and a stroked
+line renders to a PNG with sha256
 `3ab6c137fc516e741d41b645ad4115286467046383536a5252cb7560cc060ea1` upstream
 and `dfeb82a0c2f49bc50ccc1fdabbe3f0e164fa8f3019dc4dbddba1bdb924f2bc90`
-from the fork. Of 90,000 pixels, 898 differ by more than one step in some
-channel. The mean of the largest channel difference per pixel is 0.227.
-The largest straight-channel difference is 255 at pixels with alpha at
-most 2, where the premultiplied values differ by one step.
+from the fork at that commit. Of 90,000 pixels, 898 differ by more than
+one step in some channel. The mean of the largest channel difference per
+pixel is 0.227. The largest straight-channel difference is 255 at pixels
+with alpha at most 2, where the premultiplied values differ by one step.
 
 ### Reproduce the comparison
 
