@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::geom::{NonZeroRect, Size, Transform};
 use skrifa::font::Variation;
 use skrifa::font::glyph::bitmap::{BitmapSource, Pixels};
 use skrifa::font::glyph::outline::{DrawOptions, PathSink};
@@ -11,7 +12,6 @@ use skrifa::raw::TableProvider as _;
 use skrifa::raw::types::{Matrix, NameId};
 use skrifa::{DrawMemory, Tag};
 use svgtypes::Color;
-use tiny_skia_path::{NonZeroRect, Size, Transform};
 use xmlwriter::XmlWriter;
 
 use super::colr::GlyphPainter;
@@ -42,7 +42,7 @@ pub(crate) struct LoadedFont {
 pub(crate) struct FontInstance {
     pub(crate) font: skrifa::Font,
     pub(crate) plans: Vec<harfrust::ShapePlan>,
-    outlines: HashMap<GlyphId, Option<tiny_skia_path::Path>>,
+    outlines: HashMap<GlyphId, Option<crate::geom::path::Path>>,
     colr: HashMap<GlyphId, Option<Tree>>,
 }
 
@@ -89,7 +89,7 @@ impl FontCache {
         key: FontKey,
         glyph: GlyphId,
         variations: impl IntoIterator<Item = FontVariation>,
-    ) -> Option<tiny_skia_path::Path> {
+    ) -> Option<crate::geom::path::Path> {
         let instance = self.get(key)?.instance(variations);
         instance
             .outlines
@@ -215,7 +215,7 @@ pub(crate) fn with_optical_sizing(
 
 #[derive(Default)]
 struct PathBuilder {
-    builder: tiny_skia_path::PathBuilder,
+    builder: crate::geom::path::PathBuilder,
 }
 
 impl PathSink for PathBuilder {
@@ -241,7 +241,7 @@ impl PathSink for PathBuilder {
 }
 
 #[inline(never)]
-fn outline(font: &skrifa::Font, glyph_id: GlyphId) -> Option<tiny_skia_path::Path> {
+fn outline(font: &skrifa::Font, glyph_id: GlyphId) -> Option<crate::geom::path::Path> {
     let outline = font.outline_glyphs().get(glyph_id.into())?;
 
     let mut builder = PathBuilder::default();

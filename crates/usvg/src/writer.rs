@@ -1156,7 +1156,7 @@ fn write_path(
     xml.write_transform(AId::Transform, path_transform, opt);
 
     xml.write_attribute_raw("d", |buf| {
-        use tiny_skia_path::PathSegment;
+        use crate::geom::path::PathSegment;
 
         for seg in path.data.segments() {
             match seg {

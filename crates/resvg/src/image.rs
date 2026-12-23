@@ -3,7 +3,7 @@
 
 use crate::surface::{Layer, Surface, composite_over};
 
-pub fn render(image: &usvg::Image, transform: tiny_skia::Transform, surface: &mut Surface<'_>) {
+pub fn render(image: &usvg::Image, transform: usvg::Transform, surface: &mut Surface<'_>) {
     if !image.is_visible() {
         return;
     }
@@ -12,7 +12,7 @@ pub fn render(image: &usvg::Image, transform: tiny_skia::Transform, surface: &mu
 
 pub fn render_inner(
     image_kind: &usvg::ImageKind,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     rendering_mode: usvg::ImageRendering,
     surface: &mut Surface<'_>,
 ) {
@@ -31,7 +31,7 @@ pub fn render_inner(
     }
 }
 
-fn render_vector(tree: &usvg::Tree, transform: tiny_skia::Transform, surface: &mut Surface<'_>) {
+fn render_vector(tree: &usvg::Tree, transform: usvg::Transform, surface: &mut Surface<'_>) {
     let Some(mut layer) = Layer::new(surface.width(), surface.height()) else {
         return;
     };
@@ -78,7 +78,7 @@ mod raster_images {
     }
 
     fn decode_png(data: &[u8]) -> Option<Tile> {
-        let pixmap = tiny_skia::Pixmap::decode_png(data).ok()?;
+        let pixmap = crate::Pixmap::decode_png(data).ok()?;
         Some(Tile::from_premultiplied(
             pixmap.data(),
             pixmap.width(),
@@ -154,7 +154,7 @@ mod raster_images {
 
     pub(crate) fn render_raster(
         image: &usvg::ImageKind,
-        transform: tiny_skia::Transform,
+        transform: usvg::Transform,
         rendering_mode: usvg::ImageRendering,
         surface: &mut Surface<'_>,
     ) -> Option<()> {

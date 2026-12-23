@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use crate::geom::Point;
 use strict_num::NonZeroPositiveF32;
 use svgtypes::Length;
-use tiny_skia_path::Point;
 
 use super::converter;
 use super::svgtree::{AId, EId, SvgNode};
@@ -14,7 +14,7 @@ use crate::{
     ViewBox,
 };
 
-// Similar to `tiny_skia_path::PathSegment`, but without the `QuadTo`.
+// Similar to `crate::geom::path::PathSegment`, but without the `QuadTo`.
 #[derive(Copy, Clone, Debug)]
 enum Segment {
     MoveTo(Point),
@@ -44,7 +44,7 @@ pub(crate) fn is_valid(node: SvgNode) -> bool {
 
 pub(crate) fn convert(
     node: SvgNode,
-    path: &tiny_skia_path::Path,
+    path: &crate::geom::path::Path,
     state: &converter::State,
     cache: &mut converter::Cache,
     parent: &mut Group,
@@ -85,7 +85,7 @@ enum MarkerOrientation {
 
 fn resolve(
     shape_node: SvgNode,
-    path: &tiny_skia_path::Path,
+    path: &crate::geom::path::Path,
     marker_node: SvgNode,
     marker_kind: MarkerKind,
     state: &converter::State,
@@ -123,7 +123,7 @@ fn resolve(
 
         let mut clip_path = ClipPath::empty(cache.gen_clip_path_id());
 
-        let mut path = Path::new_simple(Arc::new(tiny_skia_path::PathBuilder::from_rect(
+        let mut path = Path::new_simple(Arc::new(crate::geom::path::PathBuilder::from_rect(
             clip_rect.to_rect(),
         )));
         path.fill = Some(Fill::default());
@@ -141,25 +141,25 @@ fn resolve(
     let mut prev_move = Point::zero();
     for seg in path.segments() {
         match seg {
-            tiny_skia_path::PathSegment::MoveTo(p) => {
+            crate::geom::path::PathSegment::MoveTo(p) => {
                 segments.push(Segment::MoveTo(p));
                 prev = p;
                 prev_move = p;
             }
-            tiny_skia_path::PathSegment::LineTo(p) => {
+            crate::geom::path::PathSegment::LineTo(p) => {
                 segments.push(Segment::LineTo(p));
                 prev = p;
             }
-            tiny_skia_path::PathSegment::QuadTo(p1, p) => {
+            crate::geom::path::PathSegment::QuadTo(p1, p) => {
                 let (p1, p2, p) = quad_to_curve(prev, p1, p);
                 segments.push(Segment::CubicTo(p1, p2, p));
                 prev = p;
             }
-            tiny_skia_path::PathSegment::CubicTo(p1, p2, p) => {
+            crate::geom::path::PathSegment::CubicTo(p1, p2, p) => {
                 segments.push(Segment::CubicTo(p1, p2, p));
                 prev = p;
             }
-            tiny_skia_path::PathSegment::Close => {
+            crate::geom::path::PathSegment::Close => {
                 segments.push(Segment::Close);
                 prev = prev_move;
             }
@@ -174,7 +174,7 @@ fn resolve(
         MarkerOrientation::Angle(_) => Vec::new(),
     };
 
-    let draw_marker = |p: tiny_skia_path::Point, idx: usize| {
+    let draw_marker = |p: crate::geom::Point, idx: usize| {
         let mut ts = Transform::from_translate(p.x, p.y);
 
         let angle = match orientation {
@@ -226,7 +226,7 @@ fn stroke_scale(
 
 fn draw_markers<P>(path: &[Segment], kind: MarkerKind, mut draw_marker: P)
 where
-    P: FnMut(tiny_skia_path::Point, usize),
+    P: FnMut(crate::geom::Point, usize),
 {
     match kind {
         MarkerKind::Start => {
@@ -394,7 +394,7 @@ fn calc_angle((a, b): (Point, Point), (c, d): (Point, Point)) -> f32 {
     normalize(angle).to_degrees()
 }
 
-fn get_subpath_start(segments: &[Segment], idx: usize) -> tiny_skia_path::Point {
+fn get_subpath_start(segments: &[Segment], idx: usize) -> crate::geom::Point {
     let offset = segments.len() - idx;
     for seg in segments.iter().rev().skip(offset) {
         if let Segment::MoveTo(p) = *seg {
@@ -402,10 +402,10 @@ fn get_subpath_start(segments: &[Segment], idx: usize) -> tiny_skia_path::Point 
         }
     }
 
-    tiny_skia_path::Point::zero()
+    crate::geom::Point::zero()
 }
 
-fn get_prev_vertex(segments: &[Segment], idx: usize) -> tiny_skia_path::Point {
+fn get_prev_vertex(segments: &[Segment], idx: usize) -> crate::geom::Point {
     match segments[idx - 1] {
         Segment::MoveTo(p) => p,
         Segment::LineTo(p) => p,

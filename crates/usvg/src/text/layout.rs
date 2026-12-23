@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
+use crate::geom::{NonZeroRect, Transform};
 use harfrust::ShapeOptions;
 use kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
 use strict_num::NonZeroPositiveF32;
-use tiny_skia_path::{NonZeroRect, Transform};
 use unicode_script::UnicodeScript;
 
 use super::cache::{FontCache, FontInstance, with_optical_sizing};
@@ -376,7 +376,7 @@ fn convert_span(
     text_ts: Transform,
 ) -> Option<(Vec<GlyphCluster>, NonZeroRect)> {
     let mut span_clusters = vec![];
-    let mut bboxes_builder = tiny_skia_path::PathBuilder::new();
+    let mut bboxes_builder = crate::geom::path::PathBuilder::new();
 
     for cluster in clusters {
         if !cluster.visible || !span_contains(span, cluster.byte_idx) {
@@ -451,7 +451,7 @@ pub(crate) fn convert_decoration(
 
     let thickness = font.underline_thickness(span.font_size.get());
 
-    let mut builder = tiny_skia_path::PathBuilder::new();
+    let mut builder = crate::geom::path::PathBuilder::new();
     for dec_span in decoration_spans {
         let rect = match NonZeroRect::from_xywh(0.0, -thickness / 2.0, dec_span.width, thickness) {
             Some(v) => v,
@@ -463,7 +463,7 @@ pub(crate) fn convert_decoration(
 
         let ts = dec_span.transform.pre_translate(0.0, dy);
 
-        let mut path = tiny_skia_path::PathBuilder::from_rect(rect.to_rect());
+        let mut path = crate::geom::path::PathBuilder::from_rect(rect.to_rect());
         path = match path.transform(ts) {
             Some(v) => v,
             None => continue,
@@ -752,7 +752,7 @@ fn collect_normals(
     text: &Text,
     clusters: &[GlyphCluster],
     shifts: &[(f32, f32)],
-    path: &tiny_skia_path::Path,
+    path: &crate::geom::path::Path,
     offset: f32,
 ) -> Vec<Option<PathNormal>> {
     let mut offsets = Vec::with_capacity(clusters.len());
@@ -775,8 +775,9 @@ fn collect_normals(
         }
     }
 
-    let mut prev_mx = path.points()[0].x;
-    let mut prev_my = path.points()[0].y;
+    let first = path.first_point().unwrap_or_else(crate::geom::Point::zero);
+    let mut prev_mx = first.x;
+    let mut prev_my = first.y;
     let mut prev_x = prev_mx;
     let mut prev_y = prev_my;
 
@@ -798,29 +799,29 @@ fn collect_normals(
     let mut length: f64 = 0.0;
     for seg in path.segments() {
         let curve = match seg {
-            tiny_skia_path::PathSegment::MoveTo(p) => {
+            crate::geom::path::PathSegment::MoveTo(p) => {
                 prev_mx = p.x;
                 prev_my = p.y;
                 prev_x = p.x;
                 prev_y = p.y;
                 continue;
             }
-            tiny_skia_path::PathSegment::LineTo(p) => {
+            crate::geom::path::PathSegment::LineTo(p) => {
                 create_curve_from_line(prev_x, prev_y, p.x, p.y)
             }
-            tiny_skia_path::PathSegment::QuadTo(p1, p) => kurbo::QuadBez {
+            crate::geom::path::PathSegment::QuadTo(p1, p) => kurbo::QuadBez {
                 p0: kurbo::Point::new(prev_x as f64, prev_y as f64),
                 p1: kurbo::Point::new(p1.x as f64, p1.y as f64),
                 p2: kurbo::Point::new(p.x as f64, p.y as f64),
             }
             .raise(),
-            tiny_skia_path::PathSegment::CubicTo(p1, p2, p) => kurbo::CubicBez {
+            crate::geom::path::PathSegment::CubicTo(p1, p2, p) => kurbo::CubicBez {
                 p0: kurbo::Point::new(prev_x as f64, prev_y as f64),
                 p1: kurbo::Point::new(p1.x as f64, p1.y as f64),
                 p2: kurbo::Point::new(p2.x as f64, p2.y as f64),
                 p3: kurbo::Point::new(p.x as f64, p.y as f64),
             },
-            tiny_skia_path::PathSegment::Close => {
+            crate::geom::path::PathSegment::Close => {
                 create_curve_from_line(prev_x, prev_y, prev_mx, prev_my)
             }
         };

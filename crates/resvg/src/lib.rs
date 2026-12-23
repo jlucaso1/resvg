@@ -5,9 +5,9 @@
 [resvg](https://github.com/linebender/resvg) is an SVG rendering library.
 
 This fork renders through [risco](https://github.com/jlucaso1/risco)
-on the CPU. The pixmap type stays the tiny-skia one for API
-compatibility. Rasterization, painting, blending, clipping, masks
+on the CPU. Rasterization, painting, blending, clipping, masks
 and layer compositing run over risco batches and surfaces.
+The pixmap and geometry types are defined in this workspace.
 */
 
 #![forbid(unsafe_code)]
@@ -19,8 +19,8 @@ and layer compositing run over risco batches and surfaces.
 #![allow(clippy::upper_case_acronyms)]
 #![allow(clippy::wrong_self_convention)]
 
+pub use pixmap::{BYTES_PER_PIXEL, Pixmap, PixmapMut, PixmapRef};
 pub use risco;
-pub use tiny_skia;
 pub use usvg;
 
 mod affine;
@@ -32,6 +32,7 @@ mod image;
 mod mask;
 mod paint;
 mod path;
+mod pixmap;
 mod raster;
 mod render;
 mod stroke;
@@ -45,7 +46,7 @@ pub(crate) use surface::Surface;
 /// false without touching `data` when the size does not match.
 pub fn render_rgba(
     tree: &usvg::Tree,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     data: &mut [u8],
     width: u32,
     height: u32,
@@ -62,7 +63,7 @@ pub fn render_rgba(
     let max_bbox = max_filter_bbox(width, height);
     let ctx = render::Context {
         max_bbox,
-        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, width, height).unwrap(),
+        needed_bbox: usvg::IntRect::from_xywh(0, 0, width, height).unwrap(),
     };
     let mut surface = Surface::new(data, width, height);
     render::render_nodes(tree.root(), &ctx, transform, &mut surface);
@@ -75,16 +76,12 @@ pub fn render_rgba(
 /// Can be used to position SVG inside the `pixmap`.
 ///
 /// The produced content is in the sRGB color space.
-pub fn render(
-    tree: &usvg::Tree,
-    transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
-) {
+pub fn render(tree: &usvg::Tree, transform: usvg::Transform, pixmap: &mut PixmapMut) {
     let max_bbox = max_filter_bbox(pixmap.width(), pixmap.height());
 
     let ctx = render::Context {
         max_bbox,
-        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap(),
+        needed_bbox: usvg::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap(),
     };
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut surface = Surface::new(pixmap.data_mut(), width, height);
@@ -103,8 +100,8 @@ pub fn render(
 /// The produced content is in the sRGB color space.
 pub fn render_node(
     node: &usvg::Node,
-    mut transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
+    mut transform: usvg::Transform,
+    pixmap: &mut PixmapMut,
 ) -> Option<()> {
     let bbox = node.abs_layer_bounding_box()?;
 
@@ -114,7 +111,7 @@ pub fn render_node(
 
     let ctx = render::Context {
         max_bbox,
-        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap(),
+        needed_bbox: usvg::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap(),
     };
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut surface = Surface::new(pixmap.data_mut(), width, height);
@@ -125,13 +122,13 @@ pub fn render_node(
 
 pub(crate) fn render_tree_into(
     tree: &usvg::Tree,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) {
     let (width, height) = (surface.width(), surface.height());
     let ctx = render::Context {
         max_bbox: max_filter_bbox(width, height),
-        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, width, height).unwrap(),
+        needed_bbox: usvg::IntRect::from_xywh(0, 0, width, height).unwrap(),
     };
     render::render_nodes(tree.root(), &ctx, transform, surface);
 }
@@ -150,16 +147,15 @@ impl<T> OptionLog for Option<T> {
     }
 }
 
-fn max_filter_bbox(width: u32, height: u32) -> tiny_skia::IntRect {
-    tiny_skia::IntRect::from_xywh(
+fn max_filter_bbox(width: u32, height: u32) -> usvg::IntRect {
+    usvg::IntRect::from_xywh(
         i32::try_from(width).unwrap_or(i32::MAX).saturating_mul(-2),
         i32::try_from(height).unwrap_or(i32::MAX).saturating_mul(-2),
         width.saturating_mul(5),
         height.saturating_mul(5),
     )
     .unwrap_or_else(|| {
-        tiny_skia::IntRect::from_ltrb(i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2)
-            .unwrap()
+        usvg::IntRect::from_ltrb(i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2).unwrap()
     })
 }
 
@@ -183,7 +179,7 @@ mod tests {
         let mut data = vec![0u8; 4 * 4 * 4];
         assert!(super::render_rgba(
             &tree,
-            tiny_skia::Transform::identity(),
+            usvg::Transform::identity(),
             &mut data,
             4,
             4

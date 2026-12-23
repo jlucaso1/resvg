@@ -3,7 +3,7 @@
 
 use crate::error::Error;
 use com::sys::S_OK;
-use resvg::{tiny_skia, usvg};
+use resvg::{usvg, Pixmap};
 use std::mem;
 use std::ptr;
 use winapi::ctypes::c_void;
@@ -39,7 +39,7 @@ pub unsafe fn tree_from_istream(pstream: LPSTREAM) -> Result<usvg::Tree, Error> 
     Ok(tree)
 }
 
-pub fn render_thumbnail(tree: &Option<usvg::Tree>, cx: u32) -> Result<tiny_skia::Pixmap, Error> {
+pub fn render_thumbnail(tree: &Option<usvg::Tree>, cx: u32) -> Result<Pixmap, Error> {
     if cx == 0 {
         return Err(Error::RenderError);
     }
@@ -53,17 +53,17 @@ pub fn render_thumbnail(tree: &Option<usvg::Tree>, cx: u32) -> Result<tiny_skia:
     }
     .ok_or(Error::RenderError)?;
 
-    let transform = tiny_skia::Transform::from_scale(
+    let transform = usvg::Transform::from_scale(
         size.width() as f32 / tree.size().width() as f32,
         size.height() as f32 / tree.size().height() as f32,
     );
 
-    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
+    let mut pixmap = Pixmap::new(size.width(), size.height()).unwrap();
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     Ok(pixmap)
 }
 
-pub unsafe fn img_to_hbitmap(img: &tiny_skia::Pixmap) -> Result<HBITMAP, Error> {
+pub unsafe fn img_to_hbitmap(img: &Pixmap) -> Result<HBITMAP, Error> {
     let hdc: HDC = ptr::null_mut();
     let mut bmi: BITMAPINFO = Default::default();
     bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -81,12 +81,19 @@ pub unsafe fn img_to_hbitmap(img: &tiny_skia::Pixmap) -> Result<HBITMAP, Error> 
 
     let mut i = 0;
     let ppv_bits = ppv_bits as *mut u8;
-    for px in img.pixels() {
-        let px = px.demultiply();
-        ptr::write(ppv_bits.offset(i + 0), px.blue());
-        ptr::write(ppv_bits.offset(i + 1), px.green());
-        ptr::write(ppv_bits.offset(i + 2), px.red());
-        ptr::write(ppv_bits.offset(i + 3), px.alpha());
+    for px in img.data().chunks_exact(4) {
+        let a = f64::from(px[3]) / 255.0;
+        let straight = |c: u8| -> u8 {
+            if px[3] == 255 {
+                c
+            } else {
+                (f64::from(c) / a + 0.5) as u8
+            }
+        };
+        ptr::write(ppv_bits.offset(i + 0), straight(px[2]));
+        ptr::write(ppv_bits.offset(i + 1), straight(px[1]));
+        ptr::write(ppv_bits.offset(i + 2), straight(px[0]));
+        ptr::write(ppv_bits.offset(i + 3), px[3]);
         i += 4;
     }
     Ok(hbitmap)

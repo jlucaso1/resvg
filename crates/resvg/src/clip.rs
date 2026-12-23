@@ -4,7 +4,7 @@
 use crate::render::Context;
 use crate::surface::{Layer, Surface, apply_alpha_mask, composite_over};
 
-pub fn apply(clip: &usvg::ClipPath, transform: tiny_skia::Transform, target: &mut Surface<'_>) {
+pub fn apply(clip: &usvg::ClipPath, transform: usvg::Transform, target: &mut Surface<'_>) {
     let Some(mut clip_layer) = Layer::new(target.width(), target.height()) else {
         return;
     };
@@ -23,7 +23,7 @@ pub fn apply(clip: &usvg::ClipPath, transform: tiny_skia::Transform, target: &mu
     apply_alpha_mask(target, &alphas);
 }
 
-fn draw_children(parent: &usvg::Group, transform: tiny_skia::Transform, surface: &mut Surface<'_>) {
+fn draw_children(parent: &usvg::Group, transform: usvg::Transform, surface: &mut Surface<'_>) {
     for child in parent.children() {
         match child {
             usvg::Node::Path(path) => {
@@ -31,8 +31,8 @@ fn draw_children(parent: &usvg::Group, transform: tiny_skia::Transform, surface:
                     continue;
                 }
                 let ctx = Context {
-                    max_bbox: tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap(),
-                    needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, 1, 1).unwrap(),
+                    max_bbox: usvg::IntRect::from_xywh(0, 0, 1, 1).unwrap(),
+                    needed_bbox: usvg::IntRect::from_xywh(0, 0, 1, 1).unwrap(),
                 };
                 let _ = crate::path::fill_path(path, &ctx, transform, surface);
             }
@@ -55,7 +55,7 @@ fn draw_children(parent: &usvg::Group, transform: tiny_skia::Transform, surface:
 fn clip_group(
     children: &usvg::Group,
     clip: &usvg::ClipPath,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) {
     let Some(mut clip_layer) = Layer::new(surface.width(), surface.height()) else {

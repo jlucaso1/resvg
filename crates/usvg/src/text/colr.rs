@@ -38,9 +38,9 @@ impl<'a> Builder<'a> {
     /// Returns a conservative bounding box of the written path.
     /// It includes curve control points, so it can be larger than the exact
     /// bounding box, but never smaller.
-    fn bounds(&self) -> Option<tiny_skia_path::Rect> {
+    fn bounds(&self) -> Option<crate::geom::Rect> {
         if self.min_x <= self.max_x && self.min_y <= self.max_y {
-            tiny_skia_path::Rect::from_ltrb(self.min_x, self.min_y, self.max_x, self.max_y)
+            crate::geom::Rect::from_ltrb(self.min_x, self.min_y, self.max_x, self.max_y)
         } else {
             None
         }
@@ -136,7 +136,7 @@ pub(crate) struct GlyphPainter<'a> {
     pub(crate) transforms_stack: Vec<Matrix<f32>>,
     /// The bounding box of every active clip, in the root coordinate space.
     /// `None` means the clip is empty (or its bounds are unknown).
-    pub(crate) clip_stack: Vec<Option<tiny_skia_path::Rect>>,
+    pub(crate) clip_stack: Vec<Option<crate::geom::Rect>>,
 }
 
 impl<'a> GlyphPainter<'a> {
@@ -253,14 +253,14 @@ impl<'a> GlyphPainter<'a> {
     }
 }
 
-fn to_tsp_transform(ts: Matrix<f32>) -> tiny_skia_path::Transform {
+fn to_geom_transform(ts: Matrix<f32>) -> crate::geom::Transform {
     let [sx, ky, kx, sy, tx, ty] = ts.elements();
-    tiny_skia_path::Transform::from_row(sx, ky, kx, sy, tx, ty)
+    crate::geom::Transform::from_row(sx, ky, kx, sy, tx, ty)
 }
 
 fn paint_transform(outline_transform: Matrix<f32>, transform: Matrix<f32>) -> Matrix<f32> {
-    let outline_transform = to_tsp_transform(outline_transform);
-    let gradient_transform = to_tsp_transform(transform);
+    let outline_transform = to_geom_transform(outline_transform);
+    let gradient_transform = to_geom_transform(transform);
 
     let ts = outline_transform
         .invert()
@@ -272,30 +272,24 @@ fn paint_transform(outline_transform: Matrix<f32>, transform: Matrix<f32>) -> Ma
 }
 
 /// Returns the bounding box of `rect` transformed by `ts`.
-fn map_rect(
-    rect: tiny_skia_path::Rect,
-    ts: tiny_skia_path::Transform,
-) -> Option<tiny_skia_path::Rect> {
+fn map_rect(rect: crate::geom::Rect, ts: crate::geom::Transform) -> Option<crate::geom::Rect> {
     let mut points = [
-        tiny_skia_path::Point::from_xy(rect.left(), rect.top()),
-        tiny_skia_path::Point::from_xy(rect.right(), rect.top()),
-        tiny_skia_path::Point::from_xy(rect.left(), rect.bottom()),
-        tiny_skia_path::Point::from_xy(rect.right(), rect.bottom()),
+        crate::geom::Point::from_xy(rect.left(), rect.top()),
+        crate::geom::Point::from_xy(rect.right(), rect.top()),
+        crate::geom::Point::from_xy(rect.left(), rect.bottom()),
+        crate::geom::Point::from_xy(rect.right(), rect.bottom()),
     ];
     ts.map_points(&mut points);
     let min_x = points.iter().map(|p| p.x).fold(f32::MAX, f32::min);
     let min_y = points.iter().map(|p| p.y).fold(f32::MAX, f32::min);
     let max_x = points.iter().map(|p| p.x).fold(f32::MIN, f32::max);
     let max_y = points.iter().map(|p| p.y).fold(f32::MIN, f32::max);
-    tiny_skia_path::Rect::from_ltrb(min_x, min_y, max_x, max_y)
+    crate::geom::Rect::from_ltrb(min_x, min_y, max_x, max_y)
 }
 
 /// Returns the intersection of two rects, or `None` when they do not overlap.
-fn intersect_rects(
-    a: tiny_skia_path::Rect,
-    b: tiny_skia_path::Rect,
-) -> Option<tiny_skia_path::Rect> {
-    tiny_skia_path::Rect::from_ltrb(
+fn intersect_rects(a: crate::geom::Rect, b: crate::geom::Rect) -> Option<crate::geom::Rect> {
+    crate::geom::Rect::from_ltrb(
         a.left().max(b.left()),
         a.top().max(b.top()),
         a.right().min(b.right()),
@@ -326,7 +320,7 @@ impl GlyphPainter<'_> {
     /// (an empty path on failure), records the current transform as the
     /// outline transform and returns the outline's conservative bounding box
     /// in the glyph's local coordinate space.
-    fn outline_glyph(&mut self, glyph_id: GlyphId) -> Option<tiny_skia_path::Rect> {
+    fn outline_glyph(&mut self, glyph_id: GlyphId) -> Option<crate::geom::Rect> {
         self.path_buf.clear();
 
         let mut bounds = None;
@@ -459,7 +453,7 @@ impl PaintSink for GlyphPainter<'_> {
         self.clip_with_path(&path);
 
         let root_bounds =
-            bounds.and_then(|b| map_rect(b, to_tsp_transform(self.outline_transform)));
+            bounds.and_then(|b| map_rect(b, to_geom_transform(self.outline_transform)));
         self.clip_stack.push(root_bounds);
     }
 
@@ -478,8 +472,8 @@ impl PaintSink for GlyphPainter<'_> {
         self.outline_transform = self.transform;
         self.clip_with_path(&clip_path);
 
-        let bounds = tiny_skia_path::Rect::from_ltrb(x_min, y_min, x_max, y_max)
-            .and_then(|b| map_rect(b, to_tsp_transform(self.outline_transform)));
+        let bounds = crate::geom::Rect::from_ltrb(x_min, y_min, x_max, y_max)
+            .and_then(|b| map_rect(b, to_geom_transform(self.outline_transform)));
         self.clip_stack.push(bounds);
     }
 
@@ -497,7 +491,7 @@ impl PaintSink for GlyphPainter<'_> {
             return;
         }
 
-        let mut region: Option<tiny_skia_path::Rect> = None;
+        let mut region: Option<crate::geom::Rect> = None;
         for bounds in &self.clip_stack {
             // A clip with no (or unknown) bounds clips everything away.
             let Some(bounds) = bounds else { return };

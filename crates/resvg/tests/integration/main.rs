@@ -113,8 +113,8 @@ pub fn render_inner(name: &str, test_mode: TestMode) -> usize {
                 .to_int_size()
                 .scale_to_width(IMAGE_SIZE)
                 .unwrap();
-            pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
-            let render_ts = tiny_skia::Transform::from_scale(
+            pixmap = resvg::Pixmap::new(size.width(), size.height()).unwrap();
+            let render_ts = usvg::Transform::from_scale(
                 size.width() as f32 / tree.size().width() as f32,
                 size.height() as f32 / tree.size().height() as f32,
             );
@@ -123,13 +123,13 @@ pub fn render_inner(name: &str, test_mode: TestMode) -> usize {
         TestMode::Node(id) => {
             let node = tree.node_by_id(id).unwrap();
             size = node.abs_layer_bounding_box().unwrap().size().to_int_size();
-            pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
-            resvg::render_node(node, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+            pixmap = resvg::Pixmap::new(size.width(), size.height()).unwrap();
+            resvg::render_node(node, usvg::Transform::identity(), &mut pixmap.as_mut());
         }
         TestMode::Extra(scale) => {
             size = tree.size().to_int_size().scale_by(scale).unwrap();
-            pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
-            let render_ts = tiny_skia::Transform::from_scale(scale, scale);
+            pixmap = resvg::Pixmap::new(size.width(), size.height()).unwrap();
+            let render_ts = usvg::Transform::from_scale(scale, scale);
             resvg::render(&tree, render_ts, &mut pixmap.as_mut());
         }
     }

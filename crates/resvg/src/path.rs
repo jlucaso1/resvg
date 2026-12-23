@@ -15,7 +15,7 @@ const FLATTEN_TOLERANCE: f64 = 0.2;
 pub fn render(
     path: &usvg::Path,
     ctx: &Context,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) {
     if !path.is_visible() {
@@ -33,7 +33,7 @@ pub fn render(
 pub fn fill_path(
     path: &usvg::Path,
     ctx: &Context,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) -> Option<()> {
     let fill = path.fill()?;
@@ -55,7 +55,7 @@ pub fn fill_path(
 fn stroke_path(
     path: &usvg::Path,
     ctx: &Context,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) -> Option<()> {
     let stroke = path.stroke()?;
@@ -130,7 +130,7 @@ fn spread_of(m: usvg::SpreadMethod) -> Spread {
 fn build_paint(
     paint: &usvg::Paint,
     opacity: usvg::Opacity,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     ctx: &Context,
 ) -> Option<Paint> {
     match paint {
@@ -199,10 +199,7 @@ fn gradient_stops(gradient: &usvg::BaseGradient, opacity: usvg::Opacity) -> Vec<
 
 /// Inverse map from device points to gradient user space:
 /// the inverse of `node transform * gradient transform`.
-fn device_to_gradient_inv(
-    node_ts: tiny_skia::Transform,
-    grad_ts: usvg::Transform,
-) -> Option<Affine> {
+fn device_to_gradient_inv(node_ts: usvg::Transform, grad_ts: usvg::Transform) -> Option<Affine> {
     let node = Affine::from_transform(node_ts);
     let grad = Affine::from_transform(grad_ts);
     let combined = node.concat(grad);
@@ -211,7 +208,7 @@ fn device_to_gradient_inv(
 
 fn render_pattern_tile(
     pattern: &usvg::Pattern,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     ctx: &Context,
 ) -> Option<(Tile, Affine)> {
     let ts2 = transform.pre_concat(pattern.transform());
@@ -227,10 +224,10 @@ fn render_pattern_tile(
 
     let tile_sx = f64::from(img_w) / f64::from(rect.width());
     let tile_sy = f64::from(img_h) / f64::from(rect.height());
-    let content_ts = tiny_skia::Transform::from_scale(tile_sx as f32, tile_sy as f32);
+    let content_ts = usvg::Transform::from_scale(tile_sx as f32, tile_sy as f32);
     let tile_ctx = Context {
         max_bbox: ctx.max_bbox,
-        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, img_w, img_h)?,
+        needed_bbox: usvg::IntRect::from_xywh(0, 0, img_w, img_h)?,
     };
     crate::render::render_nodes(pattern.root(), &tile_ctx, content_ts, &mut layer.surface());
 

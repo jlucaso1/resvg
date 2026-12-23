@@ -40,32 +40,52 @@ fn main() {
     collect_bboxes(tree.root(), &mut bboxes, &mut stroke_bboxes);
 
     let pixmap_size = tree.size().to_int_size().scale_by(zoom).unwrap();
-    let mut pixmap = tiny_skia::Pixmap::new(pixmap_size.width(), pixmap_size.height()).unwrap();
-    let render_ts = tiny_skia::Transform::from_scale(zoom, zoom);
+    let mut pixmap = resvg::Pixmap::new(pixmap_size.width(), pixmap_size.height()).unwrap();
+    let render_ts = usvg::Transform::from_scale(zoom, zoom);
     resvg::render(&tree, render_ts, &mut pixmap.as_mut());
 
-    let stroke = tiny_skia::Stroke {
-        width: 1.0 / zoom, // prevent stroke scaling as well
-        ..tiny_skia::Stroke::default()
-    };
-
-    let mut paint1 = tiny_skia::Paint::default();
-    paint1.set_color_rgba8(255, 0, 0, 127);
-
-    let mut paint2 = tiny_skia::Paint::default();
-    paint2.set_color_rgba8(0, 200, 0, 127);
-
-    for bbox in bboxes {
-        let path = tiny_skia::PathBuilder::from_rect(bbox);
-        pixmap.stroke_path(&path, &paint1, &stroke, render_ts, None);
-    }
-
-    for bbox in stroke_bboxes {
-        let path = tiny_skia::PathBuilder::from_rect(bbox);
-        pixmap.stroke_path(&path, &paint2, &stroke, render_ts, None);
-    }
+    draw_rects(&mut pixmap, &bboxes, zoom, [255, 0, 0, 127]);
+    draw_rects(&mut pixmap, &stroke_bboxes, zoom, [0, 200, 0, 127]);
 
     pixmap.save_png(&args[2]).unwrap();
+}
+
+fn draw_rects(pixmap: &mut resvg::Pixmap, rects: &[usvg::Rect], zoom: f32, color: [u8; 4]) {
+    let a = color[3];
+    let premult = |c: u8| -> u8 {
+        let prod = u32::from(c) * u32::from(a) + 128;
+        ((prod + (prod >> 8)) >> 8) as u8
+    };
+    let src = [premult(color[0]), premult(color[1]), premult(color[2]), a];
+    let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
+    let data = pixmap.data_mut();
+
+    let mut blend = |x: i32, y: i32| {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return;
+        }
+        let i = (y as usize * w as usize + x as usize) * 4;
+        let inv = 255u32 - u32::from(src[3]);
+        for c in 0..4 {
+            let d = u32::from(data[i + c]);
+            data[i + c] = (u32::from(src[c]) + (d * inv + 127) / 255) as u8;
+        }
+    };
+
+    for r in rects {
+        let x0 = (r.left() * zoom).round() as i32;
+        let y0 = (r.top() * zoom).round() as i32;
+        let x1 = (r.right() * zoom).round() as i32;
+        let y1 = (r.bottom() * zoom).round() as i32;
+        for x in x0..=x1 {
+            blend(x, y0);
+            blend(x, y1);
+        }
+        for y in y0..=y1 {
+            blend(x0, y);
+            blend(x1, y);
+        }
+    }
 }
 
 fn collect_bboxes(

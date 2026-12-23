@@ -4,7 +4,7 @@
 use std::mem;
 use std::sync::Arc;
 
-use tiny_skia_path::{NonZeroRect, Transform};
+use crate::geom::{NonZeroRect, Transform};
 
 use crate::text::cache::{FontCache, with_optical_sizing};
 use crate::*;
@@ -19,12 +19,12 @@ fn resolve_rendering_mode(text: &Text) -> ShapeRendering {
 
 fn push_outline_paths(
     span: &layout::Span,
-    builder: &mut tiny_skia_path::PathBuilder,
+    builder: &mut crate::geom::path::PathBuilder,
     new_children: &mut Vec<Node>,
     rendering_mode: ShapeRendering,
     abs_transform: Transform,
 ) {
-    let builder = mem::replace(builder, tiny_skia_path::PathBuilder::new());
+    let builder = mem::replace(builder, crate::geom::path::PathBuilder::new());
 
     if let Some(data) = builder.finish() {
         let path = Path::new(
@@ -66,7 +66,7 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group, 
         // span to we push the actual outline paths into new_children. This way, we don't need
         // to create a new path for every glyph if we have many consecutive glyphs
         // with just outlines (which is the most common case).
-        let mut span_builder = tiny_skia_path::PathBuilder::new();
+        let mut span_builder = crate::geom::path::PathBuilder::new();
 
         let variations = with_optical_sizing(
             &span.variations,

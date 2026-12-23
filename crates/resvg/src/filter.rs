@@ -6,7 +6,7 @@ use filtra::types as ft;
 
 use crate::surface::{Layer, Surface};
 
-pub fn apply(filter: &usvg::filter::Filter, ts: tiny_skia::Transform, layer: &mut Layer) {
+pub fn apply(filter: &usvg::filter::Filter, ts: usvg::Transform, layer: &mut Layer) {
     let (sx, sy) = ts.get_scale();
     let transform = filtra::Transform::new(sx, sy, ts.tx, ts.ty);
 
@@ -39,7 +39,7 @@ fn render_image(
     let mut target = Surface::new(data, width, height);
 
     // usvg places the content relative to the top-left corner of the subregion.
-    let ts = tiny_skia::Transform::from_row(
+    let ts = usvg::Transform::from_row(
         transform.sx,
         0.0,
         0.0,
@@ -47,7 +47,7 @@ fn render_image(
         subregion.x * transform.sx + transform.tx - rect.x0 as f32,
         subregion.y * transform.sy + transform.ty - rect.y0 as f32,
     );
-    let bbox = tiny_skia::IntRect::from_xywh(0, 0, width, height).unwrap();
+    let bbox = usvg::IntRect::from_xywh(0, 0, width, height).unwrap();
     let ctx = crate::render::Context {
         max_bbox: bbox,
         needed_bbox: bbox,

@@ -28,7 +28,7 @@ fn main() {
     };
 
     let pixmap_size = tree.size().to_int_size();
-    let mut pixmap = tiny_skia::Pixmap::new(pixmap_size.width(), pixmap_size.height()).unwrap();
-    resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+    let mut pixmap = resvg::Pixmap::new(pixmap_size.width(), pixmap_size.height()).unwrap();
+    resvg::render(&tree, usvg::Transform::default(), &mut pixmap.as_mut());
     pixmap.save_png(&args[2]).unwrap();
 }

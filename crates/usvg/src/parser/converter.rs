@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::geom::path::PathBuilder;
 use svgtypes::{Length, LengthUnit as Unit, PaintOrderKind, TransformOrigin};
-use tiny_skia_path::PathBuilder;
 
 use super::svgtree::{self, AId, EId, FromValue, SvgNode};
 use super::units::{self, convert_length};
@@ -799,13 +799,13 @@ pub(crate) fn convert_group(
 
 fn convert_path(
     node: SvgNode,
-    tiny_skia_path: Arc<tiny_skia_path::Path>,
+    path_data: Arc<crate::geom::path::Path>,
     state: &State,
     cache: &mut Cache,
     parent: &mut Group,
 ) {
-    debug_assert!(tiny_skia_path.len() >= 2);
-    if tiny_skia_path.len() < 2 {
+    debug_assert!(path_data.len() >= 2);
+    if path_data.len() < 2 {
         return;
     }
 
@@ -814,7 +814,7 @@ fn convert_path(
         return;
     }
 
-    let has_bbox = tiny_skia_path.bounds().width() > 0.0 && tiny_skia_path.bounds().height() > 0.0;
+    let has_bbox = path_data.bounds().width() > 0.0 && path_data.bounds().height() > 0.0;
     let mut fill = super::style::resolve_fill(node, has_bbox, state, cache);
     let mut stroke = super::style::resolve_stroke(node, has_bbox, state, cache);
     let mut visible = visibility == Visibility::Visible;
@@ -844,7 +844,7 @@ fn convert_path(
                 context_transform,
                 context_bbox.map(|r| r.to_rect()),
                 path_transform,
-                Some(tiny_skia_path.bounds()),
+                Some(path_data.bounds()),
                 cache,
             );
             fill.context_element = None;
@@ -852,7 +852,7 @@ fn convert_path(
     }
 
     if let Some(stroke) = stroke.as_mut() {
-        super::style::calibrate_path_dashes(node, &tiny_skia_path, stroke);
+        super::style::calibrate_path_dashes(node, &path_data, stroke);
         if let (Some(ContextElement::PathNode), Some((context_transform, context_bbox))) =
             (stroke.context_element, state.context_path)
         {
@@ -862,7 +862,7 @@ fn convert_path(
                 context_transform,
                 context_bbox.map(|r| r.to_rect()),
                 path_transform,
-                Some(tiny_skia_path.bounds()),
+                Some(path_data.bounds()),
                 cache,
             );
             stroke.context_element = None;
@@ -879,7 +879,7 @@ fn convert_path(
 
         let mut marker_state = state.clone();
 
-        let bbox = tiny_skia_path
+        let bbox = path_data
             .compute_tight_bounds()
             .and_then(|r| r.to_non_zero_rect());
 
@@ -896,13 +896,7 @@ fn convert_path(
         marker_state.context_element = Some((fill, stroke));
         marker_state.context_path = Some((path_transform, bbox));
 
-        marker::convert(
-            node,
-            &tiny_skia_path,
-            &marker_state,
-            cache,
-            &mut marker_group,
-        );
+        marker::convert(node, &path_data, &marker_state, cache, &mut marker_group);
         marker = Some(marker_group);
     }
 
@@ -920,7 +914,7 @@ fn convert_path(
         stroke,
         paint_order,
         rendering_mode,
-        tiny_skia_path,
+        path_data,
         path_transform,
     );
 

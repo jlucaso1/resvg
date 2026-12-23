@@ -24,7 +24,7 @@ impl Affine {
         f: 0.0,
     };
 
-    pub fn from_transform(ts: tiny_skia::Transform) -> Self {
+    pub fn from_transform(ts: usvg::Transform) -> Self {
         Self {
             a: f64::from(ts.sx),
             b: f64::from(ts.ky),
@@ -114,9 +114,9 @@ mod tests {
 
     #[test]
     fn matches_transform_fields() {
-        let ts = tiny_skia::Transform::from_row(2.0, 0.5, -1.0, 3.0, 10.0, 20.0);
+        let ts = usvg::Transform::from_row(2.0, 0.5, -1.0, 3.0, 10.0, 20.0);
         let aff = Affine::from_transform(ts);
-        let mut p = tiny_skia::Point::from_xy(4.0, 5.0);
+        let mut p = usvg::Point::from_xy(4.0, 5.0);
         ts.map_point(&mut p);
         let q = aff.apply(4.0, 5.0);
         assert!((q.0 - f64::from(p.x)).abs() < 1e-9);

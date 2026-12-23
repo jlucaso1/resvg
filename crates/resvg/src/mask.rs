@@ -8,12 +8,7 @@ use crate::raster::fill_polygons;
 use crate::render::Context;
 use crate::surface::{Layer, apply_alpha_mask, apply_luminance_mask};
 
-pub fn apply(
-    mask: &usvg::Mask,
-    ctx: &Context,
-    transform: tiny_skia::Transform,
-    target: &mut Layer,
-) {
+pub fn apply(mask: &usvg::Mask, ctx: &Context, transform: usvg::Transform, target: &mut Layer) {
     if mask.root().children().is_empty() {
         target.surface().zero();
         return;

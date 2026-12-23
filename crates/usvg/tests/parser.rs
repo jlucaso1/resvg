@@ -1,8 +1,8 @@
 // Copyright 2018 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use tiny_skia_path::Rect;
 use usvg::Color;
+use usvg::Rect;
 
 #[test]
 fn gradient_stop_offset_overflowing_f32() {
@@ -183,7 +183,7 @@ fn simplify_paths() {
     match path {
         usvg::Node::Path(path) => {
             // Make sure we have MLZ and not MLZZZ
-            assert_eq!(path.data().verbs().len(), 3);
+            assert_eq!(path.data().segments().count(), 3);
         }
         _ => unreachable!(),
     };

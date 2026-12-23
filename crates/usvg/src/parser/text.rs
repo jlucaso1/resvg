@@ -402,7 +402,7 @@ fn resolve_text_flow_path(
     node: SvgNode,
     state: &converter::State,
     cache: &mut converter::Cache,
-) -> Option<(NonEmptyString, Arc<tiny_skia_path::Path>, Option<f32>)> {
+) -> Option<(NonEmptyString, Arc<crate::geom::path::Path>, Option<f32>)> {
     // `path` takes precedence over `href`, unless it yields no path data.
     if let Some(path_data) = node.attribute::<&str>(AId::Path) {
         if let Some(path) = super::shapes::convert_path_data(path_data) {
@@ -419,7 +419,7 @@ fn resolve_text_flow_path(
 fn resolve_text_flow_href(
     node: SvgNode,
     state: &converter::State,
-) -> Option<(NonEmptyString, Arc<tiny_skia_path::Path>, Option<f32>)> {
+) -> Option<(NonEmptyString, Arc<crate::geom::path::Path>, Option<f32>)> {
     let linked_node = node.attribute::<SvgNode>(AId::Href)?;
     let path = super::shapes::convert(linked_node, state)?;
 

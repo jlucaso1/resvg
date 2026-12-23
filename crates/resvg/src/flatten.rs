@@ -69,13 +69,13 @@ fn flatten_cubic(
 
 /// Flatten a usvg path into contours mapped through `ts`.
 /// `tol` is measured in the mapped space.
-pub fn flatten_path(path: &tiny_skia::Path, ts: Affine, tol: f64) -> Vec<Subpath> {
+pub fn flatten_path(path: &usvg::geom::path::Path, ts: Affine, tol: f64) -> Vec<Subpath> {
     let tol = if tol > 0.0 && tol.is_finite() {
         tol
     } else {
         0.25
     };
-    let map = |p: tiny_skia::Point| ts.apply(f64::from(p.x), f64::from(p.y));
+    let map = |p: usvg::Point| ts.apply(f64::from(p.x), f64::from(p.y));
 
     let mut out: Vec<Subpath> = Vec::new();
     let mut cur = Subpath::default();
@@ -91,7 +91,7 @@ pub fn flatten_path(path: &tiny_skia::Path, ts: Affine, tol: f64) -> Vec<Subpath
 
     for seg in path.segments() {
         match seg {
-            tiny_skia::PathSegment::MoveTo(p) => {
+            usvg::geom::path::PathSegment::MoveTo(p) => {
                 if has {
                     out.push(std::mem::take(&mut cur));
                 }
@@ -101,7 +101,7 @@ pub fn flatten_path(path: &tiny_skia::Path, ts: Affine, tol: f64) -> Vec<Subpath
                 cur.points.push(q);
                 has = true;
             }
-            tiny_skia::PathSegment::LineTo(p) => {
+            usvg::geom::path::PathSegment::LineTo(p) => {
                 if !has {
                     continue;
                 }
@@ -109,7 +109,7 @@ pub fn flatten_path(path: &tiny_skia::Path, ts: Affine, tol: f64) -> Vec<Subpath
                 push_point(&mut cur, q);
                 pos = q;
             }
-            tiny_skia::PathSegment::QuadTo(c, p) => {
+            usvg::geom::path::PathSegment::QuadTo(c, p) => {
                 if !has {
                     continue;
                 }
@@ -120,7 +120,7 @@ pub fn flatten_path(path: &tiny_skia::Path, ts: Affine, tol: f64) -> Vec<Subpath
                 }
                 pos = map(p);
             }
-            tiny_skia::PathSegment::CubicTo(c1, c2, p) => {
+            usvg::geom::path::PathSegment::CubicTo(c1, c2, p) => {
                 if !has {
                     continue;
                 }
@@ -131,7 +131,7 @@ pub fn flatten_path(path: &tiny_skia::Path, ts: Affine, tol: f64) -> Vec<Subpath
                 }
                 pos = map(p);
             }
-            tiny_skia::PathSegment::Close => {
+            usvg::geom::path::PathSegment::Close => {
                 if has {
                     cur.closed = true;
                     push_point(&mut cur, start);
@@ -151,8 +151,8 @@ pub fn flatten_path(path: &tiny_skia::Path, ts: Affine, tol: f64) -> Vec<Subpath
 mod tests {
     use super::*;
 
-    fn path() -> tiny_skia::Path {
-        let mut b = tiny_skia::PathBuilder::new();
+    fn path() -> usvg::geom::path::Path {
+        let mut b = usvg::geom::path::PathBuilder::new();
         b.move_to(0.0, 0.0);
         b.quad_to(50.0, 100.0, 100.0, 0.0);
         b.close();

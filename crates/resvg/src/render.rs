@@ -6,15 +6,15 @@ use crate::affine::Affine;
 use crate::surface::{Layer, Surface, composite_transformed};
 
 pub struct Context {
-    pub max_bbox: tiny_skia::IntRect,
+    pub max_bbox: usvg::IntRect,
     /// The part of the target pixmap that contributes to the final image.
-    pub needed_bbox: tiny_skia::IntRect,
+    pub needed_bbox: usvg::IntRect,
 }
 
 pub fn render_nodes(
     parent: &usvg::Group,
     ctx: &Context,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) {
     for node in parent.children() {
@@ -25,7 +25,7 @@ pub fn render_nodes(
 pub fn render_node(
     node: &usvg::Node,
     ctx: &Context,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) {
     match node {
@@ -47,7 +47,7 @@ pub fn render_node(
 fn render_group(
     group: &usvg::Group,
     ctx: &Context,
-    transform: tiny_skia::Transform,
+    transform: usvg::Transform,
     surface: &mut Surface<'_>,
 ) -> Option<()> {
     let transform = transform.pre_concat(group.transform());
@@ -58,11 +58,11 @@ fn render_group(
     }
 
     let rest = if group.filters().is_empty() {
-        tiny_skia::Transform::identity()
+        usvg::Transform::identity()
     } else {
         let sx = transform.sx.hypot(transform.ky);
         let sy = transform.kx.hypot(transform.sy);
-        tiny_skia::Transform::from_row(
+        usvg::Transform::from_row(
             transform.sx / sx,
             transform.ky / sx,
             transform.kx / sy,
@@ -96,19 +96,19 @@ fn render_group(
 fn render_layer(
     group: &usvg::Group,
     ctx: &Context,
-    transform: tiny_skia::Transform,
-) -> Option<(Layer, tiny_skia::IntRect)> {
+    transform: usvg::Transform,
+) -> Option<(Layer, usvg::IntRect)> {
     let bbox = group.layer_bounding_box()?.transform(transform)?;
 
     let mut ibbox = if group.filters().is_empty() {
-        tiny_skia::IntRect::from_xywh(
+        usvg::IntRect::from_xywh(
             (bbox.x().floor() as i32).checked_sub(2)?,
             (bbox.y().floor() as i32).checked_sub(2)?,
             (bbox.width().ceil() as u32).checked_add(4)?,
             (bbox.height().ceil() as u32).checked_add(4)?,
         )?
     } else {
-        let bbox = tiny_skia::IntRect::from_xywh(
+        let bbox = usvg::IntRect::from_xywh(
             bbox.x().floor() as i32,
             bbox.y().floor() as i32,
             bbox.width().ceil().max(1.0) as u32,
@@ -126,13 +126,13 @@ fn render_layer(
         let mut dy = bbox.y();
         dx -= bbox.x() - ibbox.x() as f32;
         dy -= bbox.y() - ibbox.y() as f32;
-        tiny_skia::Transform::from_translate(-dx, -dy)
+        usvg::Transform::from_translate(-dx, -dy)
     };
 
     let transform = shift_ts.pre_concat(transform);
     let ctx = &Context {
         max_bbox: ctx.max_bbox.translate(-ibbox.x(), -ibbox.y())?,
-        needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())?,
+        needed_bbox: usvg::IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())?,
     };
 
     let mut layer = Layer::new(ibbox.width(), ibbox.height())
@@ -167,13 +167,9 @@ mod tests {
         let tree =
             usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())
                 .unwrap();
-        let mut pixmap = tiny_skia::Pixmap::new(1, 1).unwrap();
+        let mut pixmap = crate::Pixmap::new(1, 1).unwrap();
 
         // Just make sure we don't panic.
-        crate::render(
-            &tree,
-            tiny_skia::Transform::identity(),
-            &mut pixmap.as_mut(),
-        );
+        crate::render(&tree, usvg::Transform::identity(), &mut pixmap.as_mut());
     }
 }

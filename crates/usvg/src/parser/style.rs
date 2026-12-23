@@ -138,7 +138,7 @@ pub(crate) fn resolve_stroke(
 
 pub(crate) fn calibrate_path_dashes(
     node: SvgNode,
-    path: &tiny_skia_path::Path,
+    path: &crate::geom::path::Path,
     stroke: &mut Stroke,
 ) {
     let Some(dashes) = &mut stroke.dasharray else {

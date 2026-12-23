@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use crate::geom::path::Path;
 use kurbo::{ParamCurve, ParamCurveArclen};
 use svgtypes::Length;
-use tiny_skia_path::Path;
 
 use super::svgtree::{AId, EId, SvgNode};
 use super::{converter, units};
@@ -30,7 +30,7 @@ pub(crate) fn convert_path(node: SvgNode) -> Option<Arc<Path>> {
 }
 
 pub(crate) fn convert_path_data(value: &str) -> Option<Arc<Path>> {
-    let mut builder = tiny_skia_path::PathBuilder::new();
+    let mut builder = crate::geom::path::PathBuilder::new();
     for segment in svgtypes::SimplifyingPathParser::from(value) {
         let segment = match segment {
             Ok(v) => v,
@@ -77,8 +77,9 @@ pub(crate) fn author_path_length(node: SvgNode) -> Option<f32> {
 }
 
 pub(crate) fn path_length(path: &Path) -> f64 {
-    let mut prev_mx = path.points()[0].x;
-    let mut prev_my = path.points()[0].y;
+    let first = path.first_point().unwrap_or_else(crate::geom::Point::zero);
+    let mut prev_mx = first.x;
+    let mut prev_my = first.y;
     let mut prev_x = prev_mx;
     let mut prev_y = prev_my;
 
@@ -95,29 +96,29 @@ pub(crate) fn path_length(path: &Path) -> f64 {
     let mut length = 0.0;
     for seg in path.segments() {
         let curve = match seg {
-            tiny_skia_path::PathSegment::MoveTo(p) => {
+            crate::geom::path::PathSegment::MoveTo(p) => {
                 prev_mx = p.x;
                 prev_my = p.y;
                 prev_x = p.x;
                 prev_y = p.y;
                 continue;
             }
-            tiny_skia_path::PathSegment::LineTo(p) => {
+            crate::geom::path::PathSegment::LineTo(p) => {
                 create_curve_from_line(prev_x, prev_y, p.x, p.y)
             }
-            tiny_skia_path::PathSegment::QuadTo(p1, p) => kurbo::QuadBez::new(
+            crate::geom::path::PathSegment::QuadTo(p1, p) => kurbo::QuadBez::new(
                 kurbo::Point::new(prev_x as f64, prev_y as f64),
                 kurbo::Point::new(p1.x as f64, p1.y as f64),
                 kurbo::Point::new(p.x as f64, p.y as f64),
             )
             .raise(),
-            tiny_skia_path::PathSegment::CubicTo(p1, p2, p) => kurbo::CubicBez::new(
+            crate::geom::path::PathSegment::CubicTo(p1, p2, p) => kurbo::CubicBez::new(
                 kurbo::Point::new(prev_x as f64, prev_y as f64),
                 kurbo::Point::new(p1.x as f64, p1.y as f64),
                 kurbo::Point::new(p2.x as f64, p2.y as f64),
                 kurbo::Point::new(p.x as f64, p.y as f64),
             ),
-            tiny_skia_path::PathSegment::Close => {
+            crate::geom::path::PathSegment::Close => {
                 create_curve_from_line(prev_x, prev_y, prev_mx, prev_my)
             }
         };
@@ -166,9 +167,9 @@ fn convert_rect(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
 
     // Conversion according to https://www.w3.org/TR/SVG11/shapes.html#RectElement
     let path = if rx.approx_eq_ulps(&0.0, 4) {
-        tiny_skia_path::PathBuilder::from_rect(Rect::from_xywh(x, y, width, height)?)
+        crate::geom::path::PathBuilder::from_rect(Rect::from_xywh(x, y, width, height)?)
     } else {
-        let mut builder = tiny_skia_path::PathBuilder::new();
+        let mut builder = crate::geom::path::PathBuilder::new();
         builder.move_to(x + rx, y);
 
         builder.line_to(x + width - rx, y);
@@ -232,7 +233,7 @@ fn convert_line(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
     let x2 = node.convert_user_length(AId::X2, state, Length::zero());
     let y2 = node.convert_user_length(AId::Y2, state, Length::zero());
 
-    let mut builder = tiny_skia_path::PathBuilder::new();
+    let mut builder = crate::geom::path::PathBuilder::new();
     builder.move_to(x1, y1);
     builder.line_to(x2, y2);
     builder.finish().map(Arc::new)
@@ -249,10 +250,10 @@ fn convert_polygon(node: SvgNode) -> Option<Arc<Path>> {
     builder.finish().map(Arc::new)
 }
 
-fn points_to_path(node: SvgNode, eid: &str) -> Option<tiny_skia_path::PathBuilder> {
+fn points_to_path(node: SvgNode, eid: &str) -> Option<crate::geom::path::PathBuilder> {
     use svgtypes::PointsParser;
 
-    let mut builder = tiny_skia_path::PathBuilder::new();
+    let mut builder = crate::geom::path::PathBuilder::new();
     match node.attribute::<&str>(AId::Points) {
         Some(text) => {
             for (x, y) in PointsParser::from(text) {
@@ -327,7 +328,7 @@ fn convert_ellipse(node: SvgNode, state: &converter::State) -> Option<Arc<Path>>
 }
 
 fn ellipse_to_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Arc<Path>> {
-    let mut builder = tiny_skia_path::PathBuilder::new();
+    let mut builder = crate::geom::path::PathBuilder::new();
     builder.move_to(cx + rx, cy);
     builder.arc_to(rx, ry, 0.0, false, true, cx, cy + ry);
     builder.arc_to(rx, ry, 0.0, false, true, cx - rx, cy);
@@ -350,7 +351,7 @@ trait PathBuilderExt {
     );
 }
 
-impl PathBuilderExt for tiny_skia_path::PathBuilder {
+impl PathBuilderExt for crate::geom::path::PathBuilder {
     fn arc_to(
         &mut self,
         rx: f32,

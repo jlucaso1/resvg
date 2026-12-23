@@ -11,7 +11,6 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::slice;
 
-use resvg::tiny_skia;
 use resvg::usvg;
 
 /// @brief List of possible errors.
@@ -77,8 +76,8 @@ pub struct resvg_transform {
 
 impl resvg_transform {
     #[inline]
-    fn to_tiny_skia(&self) -> tiny_skia::Transform {
-        tiny_skia::Transform::from_row(self.a, self.b, self.c, self.d, self.e, self.f)
+    fn to_transform(&self) -> usvg::Transform {
+        usvg::Transform::from_row(self.a, self.b, self.c, self.d, self.e, self.f)
     }
 }
 
@@ -922,12 +921,12 @@ pub extern "C" fn resvg_render(
         &*tree
     };
 
-    let pixmap_len = width as usize * height as usize * tiny_skia::BYTES_PER_PIXEL;
+    let pixmap_len = width as usize * height as usize * resvg::BYTES_PER_PIXEL;
     let pixmap: &mut [u8] =
         unsafe { std::slice::from_raw_parts_mut(pixmap as *mut u8, pixmap_len) };
-    let mut pixmap = tiny_skia::PixmapMut::from_bytes(pixmap, width, height).unwrap();
+    let mut pixmap = resvg::PixmapMut::from_bytes(pixmap, width, height).unwrap();
 
-    resvg::render(&tree.0, transform.to_tiny_skia(), &mut pixmap)
+    resvg::render(&tree.0, transform.to_transform(), &mut pixmap)
 }
 
 /// @brief Renders a Node by ID onto the image.
@@ -967,12 +966,12 @@ pub extern "C" fn resvg_render_node(
     }
 
     if let Some(node) = tree.0.node_by_id(id) {
-        let pixmap_len = width as usize * height as usize * tiny_skia::BYTES_PER_PIXEL;
+        let pixmap_len = width as usize * height as usize * resvg::BYTES_PER_PIXEL;
         let pixmap: &mut [u8] =
             unsafe { std::slice::from_raw_parts_mut(pixmap as *mut u8, pixmap_len) };
-        let mut pixmap = tiny_skia::PixmapMut::from_bytes(pixmap, width, height).unwrap();
+        let mut pixmap = resvg::PixmapMut::from_bytes(pixmap, width, height).unwrap();
 
-        resvg::render_node(node, transform.to_tiny_skia(), &mut pixmap).is_some()
+        resvg::render_node(node, transform.to_transform(), &mut pixmap).is_some()
     } else {
         log::warn!("A node with '{}' ID wasn't found.", id);
         false

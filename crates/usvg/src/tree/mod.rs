@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 pub mod filter;
-mod geom;
+/// Geometry types.
+pub mod geom;
 mod text;
 
 use std::fmt::Display;
@@ -11,7 +12,6 @@ use std::sync::{Arc, OnceLock};
 pub use strict_num::{self, ApproxEqUlps, NonZeroPositiveF32, NormalizedF32, PositiveF32};
 
 pub use filtra_types;
-pub use tiny_skia_path;
 
 pub use self::geom::*;
 pub use self::text::*;
@@ -652,34 +652,6 @@ impl Stroke {
     /// Stroke linejoin.
     pub fn linejoin(&self) -> LineJoin {
         self.linejoin
-    }
-
-    /// Converts into a `tiny_skia_path::Stroke` type.
-    pub fn to_tiny_skia(&self) -> tiny_skia_path::Stroke {
-        let mut stroke = tiny_skia_path::Stroke {
-            width: self.width.get(),
-            miter_limit: self.miterlimit.get(),
-            line_cap: match self.linecap {
-                LineCap::Butt => tiny_skia_path::LineCap::Butt,
-                LineCap::Round => tiny_skia_path::LineCap::Round,
-                LineCap::Square => tiny_skia_path::LineCap::Square,
-            },
-            line_join: match self.linejoin {
-                LineJoin::Miter => tiny_skia_path::LineJoin::Miter,
-                LineJoin::MiterClip => tiny_skia_path::LineJoin::MiterClip,
-                LineJoin::Round => tiny_skia_path::LineJoin::Round,
-                LineJoin::Bevel => tiny_skia_path::LineJoin::Bevel,
-            },
-            // According to the spec, dash should not be accounted during
-            // bbox calculation.
-            dash: None,
-        };
-
-        if let Some(ref list) = self.dasharray {
-            stroke.dash = tiny_skia_path::StrokeDash::new(list.clone(), self.dashoffset);
-        }
-
-        stroke
     }
 }
 
@@ -1352,7 +1324,7 @@ pub struct Path {
     pub(crate) stroke: Option<Stroke>,
     pub(crate) paint_order: PaintOrder,
     pub(crate) rendering_mode: ShapeRendering,
-    pub(crate) data: Arc<tiny_skia_path::Path>,
+    pub(crate) data: Arc<crate::geom::path::Path>,
     pub(crate) abs_transform: Transform,
     pub(crate) bounding_boxes: OnceLock<Box<PathBoundingBoxes>>,
 }
@@ -1367,7 +1339,7 @@ pub(crate) struct PathBoundingBoxes {
 }
 
 impl Path {
-    pub(crate) fn new_simple(data: Arc<tiny_skia_path::Path>) -> Self {
+    pub(crate) fn new_simple(data: Arc<crate::geom::path::Path>) -> Self {
         Self::new(
             Box::default(),
             true,
@@ -1387,7 +1359,7 @@ impl Path {
         stroke: Option<Stroke>,
         paint_order: PaintOrder,
         rendering_mode: ShapeRendering,
-        data: Arc<tiny_skia_path::Path>,
+        data: Arc<crate::geom::path::Path>,
         abs_transform: Transform,
     ) -> Self {
         Path {
@@ -1448,7 +1420,7 @@ impl Path {
     /// Segments list.
     ///
     /// All segments are in absolute coordinates.
-    pub fn data(&self) -> &tiny_skia_path::Path {
+    pub fn data(&self) -> &crate::geom::path::Path {
         self.data.as_ref()
     }
 
@@ -1519,23 +1491,38 @@ impl Path {
         self.bounding_boxes.get_or_init(Box::default)
     }
 
-    fn abs_data(&self) -> Option<tiny_skia_path::Path> {
+    fn abs_data(&self) -> Option<crate::geom::path::Path> {
         self.data.as_ref().clone().transform(self.abs_transform)
     }
 
-    fn calculate_stroke_bbox(stroke: Option<&Stroke>, path: &tiny_skia_path::Path) -> Option<Rect> {
-        let mut stroke = stroke?.to_tiny_skia();
-        // According to the spec, dash should not be accounted during bbox calculation.
-        stroke.dash = None;
+    fn calculate_stroke_bbox(
+        stroke: Option<&Stroke>,
+        path: &crate::geom::path::Path,
+    ) -> Option<Rect> {
+        let stroke = stroke?;
+        let geom_stroke = crate::geom::path::Stroke {
+            width: stroke.width.get(),
+            miter_limit: stroke.miterlimit.get(),
+            line_cap: match stroke.linecap {
+                LineCap::Butt => crate::geom::path::LineCap::Butt,
+                LineCap::Round => crate::geom::path::LineCap::Round,
+                LineCap::Square => crate::geom::path::LineCap::Square,
+            },
+            line_join: match stroke.linejoin {
+                LineJoin::Miter => crate::geom::path::LineJoin::Miter,
+                LineJoin::MiterClip => crate::geom::path::LineJoin::MiterClip,
+                LineJoin::Round => crate::geom::path::LineJoin::Round,
+                LineJoin::Bevel => crate::geom::path::LineJoin::Bevel,
+            },
+            // According to the spec, dash should not be accounted during
+            // bbox calculation.
+            dash: None,
+        };
 
         // TODO: avoid for round and bevel caps
 
         // Expensive, but there is not much we can do about it.
-        if let Some(stroked_path) = path.stroke(&stroke, 1.0) {
-            return stroked_path.compute_tight_bounds();
-        }
-
-        None
+        path.stroke(&geom_stroke, 1.0)?.compute_tight_bounds()
     }
 
     fn subroots(&self, f: &mut dyn FnMut(&Group)) {

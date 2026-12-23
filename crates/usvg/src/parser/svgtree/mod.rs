@@ -9,7 +9,7 @@ use std::str::FromStr;
 mod parse;
 mod text;
 
-use tiny_skia_path::Transform;
+use crate::geom::Transform;
 
 use crate::{
     BlendMode, ImageRendering, Opacity, ShapeRendering, SpreadMethod, TextRendering, Units,

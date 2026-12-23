@@ -407,22 +407,22 @@ enum FitTo {
 }
 
 impl FitTo {
-    fn fit_to_size(&self, size: tiny_skia::Size) -> Option<tiny_skia::Size> {
+    fn fit_to_size(&self, size: usvg::Size) -> Option<usvg::Size> {
         match *self {
             FitTo::Original => Some(size),
             FitTo::Width(w) => size.scale_to_width(w),
             FitTo::Height(h) => size.scale_to_height(h),
-            FitTo::Size(w, h) => tiny_skia::Size::from_wh(w, h).map(|s| size.scale_to(s)),
+            FitTo::Size(w, h) => usvg::Size::from_wh(w, h).map(|s| size.scale_to(s)),
             FitTo::Zoom(z) => size.scale_by(z),
         }
     }
 
-    fn fit_to_transform(&self, original_size: tiny_skia::Size) -> tiny_skia::Transform {
+    fn fit_to_transform(&self, original_size: usvg::Size) -> usvg::Transform {
         let target_size = match self.fit_to_size(original_size) {
             Some(v) => v,
-            None => return tiny_skia::Transform::default(),
+            None => return usvg::Transform::default(),
         };
-        tiny_skia::Transform::from_scale(
+        usvg::Transform::from_scale(
             target_size.width() / original_size.width(),
             target_size.height() / original_size.height(),
         )
@@ -700,7 +700,7 @@ fn query_bbox(tree: &usvg::Tree) -> Result<(), String> {
     Ok(())
 }
 
-fn render_svg(args: &Args, tree: &usvg::Tree) -> Result<tiny_skia::Pixmap, String> {
+fn render_svg(args: &Args, tree: &usvg::Tree) -> Result<resvg::Pixmap, String> {
     let now = std::time::Instant::now();
 
     let img = if let Some(ref id) = args.export_id {
@@ -718,12 +718,17 @@ fn render_svg(args: &Args, tree: &usvg::Tree) -> Result<tiny_skia::Pixmap, Strin
 
         // Pixmap's width is limited by i32::MAX/4, we handle the creation error.
         let mut pixmap =
-            tiny_skia::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
+            resvg::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
                 .ok_or("cannot create pixmap")?;
 
         if !args.export_area_page {
             if let Some(background) = args.background {
-                pixmap.fill(svg_to_skia_color(background));
+                pixmap.fill([
+                    background.red,
+                    background.green,
+                    background.blue,
+                    background.alpha,
+                ]);
             }
         }
 
@@ -741,21 +746,19 @@ fn render_svg(args: &Args, tree: &usvg::Tree) -> Result<tiny_skia::Pixmap, Strin
 
             // Pixmap's width is limited by i32::MAX/4, we handle the creation error.
             let mut page_pixmap =
-                tiny_skia::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
+                resvg::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
                     .ok_or("cannot create pixmap")?;
 
             if let Some(background) = args.background {
-                page_pixmap.fill(svg_to_skia_color(background));
+                page_pixmap.fill([
+                    background.red,
+                    background.green,
+                    background.blue,
+                    background.alpha,
+                ]);
             }
 
-            page_pixmap.draw_pixmap(
-                bbox.x() as i32,
-                bbox.y() as i32,
-                pixmap.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                tiny_skia::Transform::default(),
-                None,
-            );
+            blit_pixmap(&mut page_pixmap, &pixmap, bbox.x() as i32, bbox.y() as i32);
             page_pixmap
         } else {
             pixmap
@@ -768,11 +771,16 @@ fn render_svg(args: &Args, tree: &usvg::Tree) -> Result<tiny_skia::Pixmap, Strin
 
         // Pixmap's width is limited by i32::MAX/4, we handle the creation error.
         let mut pixmap =
-            tiny_skia::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
+            resvg::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
                 .ok_or("cannot create pixmap")?;
 
         if let Some(background) = args.background {
-            pixmap.fill(svg_to_skia_color(background));
+            pixmap.fill([
+                background.red,
+                background.green,
+                background.blue,
+                background.alpha,
+            ]);
         }
 
         let ts = args.fit_to.fit_to_transform(tree.size());
@@ -794,18 +802,53 @@ fn render_svg(args: &Args, tree: &usvg::Tree) -> Result<tiny_skia::Pixmap, Strin
     Ok(img)
 }
 
+fn blit_pixmap(dst: &mut resvg::Pixmap, src: &resvg::Pixmap, dx: i32, dy: i32) {
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let x0 = dx.max(0);
+    let y0 = dy.max(0);
+    let x1 = (dx + sw).min(dw);
+    let y1 = (dy + sh).min(dh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let sdata = src.data();
+    let ddata = dst.data_mut();
+    let dstride = dw as usize * 4;
+    for y in y0..y1 {
+        let sy = (y - dy) as usize;
+        for x in x0..x1 {
+            let sx = (x - dx) as usize;
+            let si = (sy * sw as usize + sx) * 4;
+            let di = y as usize * dstride + x as usize * 4;
+            let sa = u32::from(sdata[si + 3]);
+            if sa == 0 {
+                continue;
+            }
+            let inv = 255 - sa;
+            for c in 0..4 {
+                let s = u32::from(sdata[si + c]);
+                let d = u32::from(ddata[di + c]);
+                let prod = d * inv + 128;
+                ddata[di + c] = (s + ((prod + (prod >> 8)) >> 8)) as u8;
+            }
+        }
+    }
+}
+
 fn trim_pixmap(
     tree: &usvg::Tree,
-    transform: tiny_skia::Transform,
-    pixmap: &tiny_skia::Pixmap,
-) -> Option<tiny_skia::Pixmap> {
+    transform: usvg::Transform,
+    pixmap: &resvg::Pixmap,
+) -> Option<resvg::Pixmap> {
     let content_area = tree.root().layer_bounding_box()?;
 
-    let limit = tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap();
+    let limit = usvg::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap();
 
     let content_area = content_area.transform(transform)?.to_int_rect();
     let content_area = fit_to_rect(content_area, limit);
-    let content_area = tiny_skia::IntRect::from_xywh(
+    let content_area = usvg::IntRect::from_xywh(
         content_area.x(),
         content_area.y(),
         content_area.width(),
@@ -816,7 +859,7 @@ fn trim_pixmap(
 }
 
 /// Fits the current rect into the specified bounds.
-fn fit_to_rect(r: tiny_skia::IntRect, bounds: tiny_skia::IntRect) -> tiny_skia::IntRect {
+fn fit_to_rect(r: usvg::IntRect, bounds: usvg::IntRect) -> usvg::IntRect {
     let mut left = r.left();
     if left < bounds.left() {
         left = bounds.left();
@@ -837,11 +880,7 @@ fn fit_to_rect(r: tiny_skia::IntRect, bounds: tiny_skia::IntRect) -> tiny_skia::
         bottom = bounds.bottom();
     }
 
-    tiny_skia::IntRect::from_ltrb(left, top, right, bottom).unwrap()
-}
-
-fn svg_to_skia_color(color: svgtypes::Color) -> tiny_skia::Color {
-    tiny_skia::Color::from_rgba8(color.red, color.green, color.blue, color.alpha)
+    usvg::IntRect::from_ltrb(left, top, right, bottom).unwrap()
 }
 
 /// A simple stderr logger.
