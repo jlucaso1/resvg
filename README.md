@@ -67,92 +67,109 @@ Run `resvg --help` for all options.
 
 Known gaps:
 
-- Three strict failures remain, all in complex-transform filter
-  tests. They differ by one coverage step at transformed layer
-  edges, and the turbulence case also differs by a few steps in
-  resampled noise detail. The 3 remaining entries are recorded
-  in `crates/resvg/tests/integration/known-diffs.txt`.
+- No strict failures remain. The strict visual suite passes 1859
+  of 1859 tests at commit `de4a9a1071e8c365eaa05d99d3ac55bd049bac3f`,
+  and `crates/resvg/tests/integration/known-diffs.txt` is empty.
+- The fork is slower than upstream on the gradient-filter and
+  large-illustration corpus files (ratios 1.3846 and 1.4488 in the
+  final run) and on text-heavy (1.1878). It is faster on strokes
+  (0.7816). The icon files match upstream within the calibration
+  noise band. See the comparison table below.
+- The fork binary is larger than upstream (stripped size
+  4,200,104 bytes against 3,937,992 bytes). Peak RSS on the large
+  corpus files is also slightly higher for the fork. See the
+  comparison table below.
 - Pattern and image fills no longer emit per-pixel quads. On the
   gradient-filter corpus file the fork peak RSS fell from 109,604 KiB to
-  33,740 KiB. See the sampled fill subsection under the comparison table
-  for the paired measurement.
+  33,740 KiB in that change. See the sampled fill subsection under the
+  comparison table for the paired measurement.
 - Blending runs in premultiplied f32 following the old backend
   formulas. Color-dodge and color-burn keep straight-space
   formulas because their premultiplied forms use an approximate
   reciprocal.
-- Masked pixels at very low alpha can differ by one premultiplied step.
-  The suite compares after demultiplication, so a one-step premultiplied
-  difference can look large in straight channels.
 
 ## Comparison with upstream
 
-Both binaries are built with the same profile on the same machine.
-They render the same corpus files.
-Each number names the upstream commit and the fork commit behind it,
-so a reader can rebuild both binaries and rerun the measurement.
-Losses are reported with the same prominence as wins.
+Both binaries were built with `cargo build --release -p resvg --bin resvg`
+on the same machine. They render the same corpus files. Each row names
+the commits behind the numbers, so a reader can rebuild both binaries
+and rerun the measurement. Losses are reported with the same prominence
+as wins.
 The machine is an aarch64 Oracle VM with 2 cores and 12 GB of RAM on Linux.
-Upstream is commit `d08bae066591076d8a77abf5b834ad19b91ea9c2` built with
-rustc 1.100.1 stable. The fork binary for the corpus run is commit
-`13e4834a` built with rustc 1.102.0-nightly from the pinned toolchain.
-The bench harness takes an exclusive flock on `/tmp/opencode/bench.lock`
-when that directory exists, because no `t3-lock` binary was on PATH and no
-lock tool was in the agent tool catalog on 2026-12-23. The same held for
-the fidelity rounds that produced the 1788, 1798 and 1856 numbers
-below. Heavy test runs used flock on that lock file. No new timing or
-memory numbers were measured in those rounds, so the timing and size
-rows below remain the earlier measurements at their named commits.
+Upstream is commit `d08bae066591076d8a77abf5b834ad19b91ea9c2`, built with
+rustc 1.100.1 from the 1.100.1 toolchain. That commit was also the
+upstream main head when the final runs were measured.
+The fork binary is commit `de4a9a1071e8c365eaa05d99d3ac55bd049bac3f`, built
+with rustc 1.102.0-nightly from the pinned nightly-2026-11-13 toolchain.
+The fork needs that nightly toolchain because the risco `soft` feature
+uses portable SIMD. Commits after `de4a9a10` in this series only add
+bench results and text. They do not change the code the binary was built
+from.
+No `t3-lock` binary was on PATH or in `~/.local/bin` on 2026-12-23. The
+bench script therefore took an exclusive flock on `/tmp/opencode/bench.lock`
+and each accepted run passed its `--max-load1 2` check after taking the
+lock and before measuring. The recorded list of concurrent cargo and
+rustc processes at the start of each final run is empty. Heavy test runs
+used flock on the same lock file.
 
 | Measure | Upstream | This fork |
 |---|---|---|
-| Binary size, stripped | 3,937,992 bytes at `d08bae06` | 4,069,032 bytes at `13e4834a` |
-| Median wall time, corpus total | 1218.6 ms | 2562.7 ms |
-| Peak RSS, highest value over the corpus | 30,292 KiB | 52,300 KiB at `21c1317e` |
-| Visual suite passes, cargo run | 1859 passed, 0 failed | 1856 passed, 3 failed strict at `c0a441e6` |
+| Binary size, stripped | 3,937,992 bytes at `d08bae06` | 4,200,104 bytes at `de4a9a10` |
+| Binary size, unstripped | 5,261,768 bytes | 5,571,872 bytes |
+| Median wall time, corpus total | 972.9 ms | 1,200.5 ms |
+| Peak RSS, highest median over the corpus | 30,368 KiB | 31,408 KiB |
+| Visual suite passes, strict cargo run | 1859 passed, 0 failed | 1859 passed, 0 failed at `de4a9a10` |
 
 The wall time row sums the per-file medians in
-`bench/results/2026-12-23-risco-ab/summary.md`.
-The stripped row comes from the same run. Unstripped sizes in that run
-were 5,260,952 bytes upstream and 5,425,152 bytes for the fork.
-The visual suite row counts strict mode for the fork, where the recorded
-list in `crates/resvg/tests/integration/known-diffs.txt` is ignored.
-With the list applied, the fork cargo run passes all 1859 tests, and every
-test not on the list must match within the same threshold.
+`bench/results/2026-12-23-final-ab-3/summary.md`, with 7 timed reps and
+2 warmup reps per file. The size rows come from the same run. The bench
+script strips a copy of each binary to measure the stripped size and
+records the sha256 of each binary in `results.json`.
+The visual suite row counts strict mode, where the recorded list in
+`crates/resvg/tests/integration/known-diffs.txt` is ignored. That list is
+now empty, so the strict and normal cargo runs give the same count for
+the fork. The upstream cell is the calibration cargo run with upstream
+code recorded in `bench/README.md`, which passed all 1859 tests.
+Peak RSS is the highest per-file median RSS over the corpus. Both peaks
+come from `large-illustration.svg`. Per-file RSS medians sit in
+`bench/README.md`.
 
-The fork peak RSS cell was re-measured at commit `21c1317e`, after the
-sampled pattern and image fill change described below. The highest value
-over the corpus then comes from `large-illustration.svg` at 52,300 KiB.
-The visual suite cell was measured at `c0a441e6`, the head before this
-README change. The other fork cells in this table stay at `13e4834a`.
-
-The upstream figures above come from the A/A calibration runs in
-`bench/results/2026-12-23-aa-calibration/`.
-Those runs used the upstream binary in both slots.
-They measure noise and set the baseline. They do not compare backends.
-Median wall time ratios between slots ranged from 0.5744 to 1.3250
-in the first calibration run and from 0.8867 to 1.0824 in the second.
-Read that range as a noise floor on that machine under that load.
+The final A/A calibration run in `bench/results/2026-12-23-final-aa/`
+used the upstream binary in both slots. It measures noise and sets the
+baseline. It does not compare backends. Median wall time ratios between
+slots ranged from 0.8983 to 1.0631 across the six files. Treat a fork to
+upstream ratio inside roughly 0.90 to 1.06 as unproven on this machine.
+Earlier calibration runs under higher load gave wider bands, from 0.5744
+to 1.3250 in the first and from 0.8867 to 1.0824 in the second. Those
+runs sit in `bench/results/2026-12-23-aa-calibration/` and
+`bench/results/2026-12-23-aa-calibration-2/`.
 The CLI fidelity baseline passes 1845 of 1850 files.
 Its 5 failures sit in the structure category and predate any backend change.
 `bench/README.md` lists them and gives the full method.
 
-The fork corpus run recorded a 1 minute load average of 3.0 on 2 cores at
-start, with cargo and rustc processes already running.
-Exact ratios from that run are contended. The direction is consistent
-with the smaller suite-input timings below, where the fork is slower on
-every input except one small icon class.
+Two repeat A/B runs sit in `bench/results/2026-12-23-final-ab/` and
+`bench/results/2026-12-23-final-ab-2/`. Absolute times rose under
+contention from other work on the machine. The load guard still passed
+at the start of each run. Corpus total ratios in those runs are 1.3875
+and 1.3079, against 1.2340 in the main run. Per-file ratios there are
+1.5318 and 1.6349 on gradient-filter, 1.6212 and 1.4015 on
+large-illustration, 0.7702 and 0.8732 on strokes, 1.1735 and 1.0147 on
+text-heavy, and 0.9548 to 1.0018 on the icon files. The fork is slower
+than upstream on gradient-filter and large-illustration in every run,
+and faster on strokes in every run. Text-heavy sits inside the
+calibration band in the second repeat run.
 
-Per-file corpus medians from `bench/results/2026-12-23-risco-ab/`, with 5
-timed reps and 1 warmup rep per file:
+Per-file corpus medians from `bench/results/2026-12-23-final-ab-3/`, with
+7 timed reps and 2 warmup reps per file:
 
 | file | upstream ms | fork ms | fork/upstream |
 |---|---|---|---|
-| gradient-filter.svg | 338.5 | 824.8 | 2.44 |
-| icon-medium.svg | 13.2 | 14.7 | 1.11 |
-| icon-small.svg | 5.0 | 4.9 | 0.97 |
-| large-illustration.svg | 471.9 | 1238.7 | 2.62 |
-| strokes.svg | 332.0 | 411.0 | 1.24 |
-| text-heavy.svg | 58.0 | 68.7 | 1.18 |
+| gradient-filter.svg | 271.9 | 376.5 | 1.3846 |
+| icon-medium.svg | 10.2 | 10.3 | 1.0053 |
+| icon-small.svg | 3.9 | 3.9 | 1.0034 |
+| large-illustration.svg | 385.8 | 558.9 | 1.4488 |
+| strokes.svg | 262.7 | 205.3 | 0.7816 |
+| text-heavy.svg | 38.4 | 45.6 | 1.1878 |
 
 ### Sampled pattern and image fill
 
@@ -184,8 +201,8 @@ its flock on `/tmp/opencode/bench.lock`, which serializes bench runs
 only. RSS comes from `wait4` rusage per child. The after value was
 33,740 KiB in the paired run, the second paired run and the full corpus
 run. The before value ranged from 109,524 KiB to 109,604 KiB across
-runs. Upstream on the same file measured 16,332 KiB in the A/B corpus
-run above.
+runs. In the final A/B run above, upstream measured 16,292 KiB on the
+same file and the fork measured 16,956 KiB.
 
 For that change alone, strict fidelity did not change.
 `RESVG_STRICT_DIFFS=1 cargo test --release --test integration` gave 770
@@ -193,33 +210,6 @@ passed and 1089 failed of 1859
 tests at both commits. Renders of 147 pattern, image and
 objectBoundingBox suite inputs at width 300 through the CLI are
 byte-identical before and after the change.
-
-### Render-only timings on suite inputs
-
-A second, smaller measurement used the CLI `--perf` rendering time on
-visual suite inputs at width 300, with the median of 11 runs per binary.
-Parse and PNG saving stay outside that timer. The same machine and
-binaries produced these numbers:
-
-| input | upstream ms | fork ms |
-|---|---|---|
-| basic shapes | 0.51 | 0.87 |
-| linear gradient, repeat spread | 0.75 | 4.17 |
-| radial gradient, fr 0.7 | 1.42 | 5.03 |
-| pattern with x and y | 1.52 | 7.46 |
-| mask, simple case | 4.12 | 12.98 |
-| filter with mask | 5.24 | 17.84 |
-| text baseline | 0.81 | 1.58 |
-| stroke dash, round caps | 0.94 | 1.60 |
-
-A first pass over basic shapes gave 1.04 ms upstream and 0.82 ms for the
-fork, so that one input is noise at this size. The other inputs kept the
-same order in both passes. Peak memory on these small inputs stayed near
-10.6 MB for both builds, with no measurable difference.
-
-To reproduce the suite timings, run each input 11 times per binary with
-`resvg --perf -w 300 input.svg out.png` and take the median of the
-`Rendering:` lines.
 
 ### Visual suite fidelity
 
@@ -231,33 +221,30 @@ RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 RESVG_DIFFSTAT=1 RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 ```
 
-Strict result at commit `c0a441e6` is 1856 passed and 3 failed out of
-1859 tests. The counts came from full strict runs on 2026-12-23 with
-the commands above. No `t3-lock` binary was on PATH, so heavy runs
-used flock on `/tmp/opencode/bench.lock` instead of the lock tool.
-The 1 minute load average during those runs was between 1 and 2.5
-on 2 cores. The counts are deterministic test outcomes and do not
-depend on timing. The starting head of this round was `f470876` at
-1798 passed and 61 failed. The recorded baselines before this round
-were 1788 passed at `dea44546`, 1388 passed at `e6c31e4b` and 770
-passed at `feb931ab`. No new timing or memory numbers were measured
-in this round.
+Strict result at commit `de4a9a1071e8c365eaa05d99d3ac55bd049bac3f` is
+1859 passed and 0 failed out of 1859 tests. The counts came from full
+strict runs on 2026-12-23 with the commands above. Heavy runs used flock
+on `/tmp/opencode/bench.lock` because no `t3-lock` binary was on PATH.
+The counts are deterministic test outcomes and do not depend on timing.
+The starting head of the final round was `60970c1e` at 1856 passed and
+3 failed. The recorded baselines before the final round were 1856
+passed at `c0a441e6`, 1798 passed at `f470876`, 1788 passed at
+`dea44546`, 1388 passed at `e6c31e4b` and 770 passed at `feb931ab`.
 
-Per category, strict pass counts at the starting head and at
-`c0a441e6` are:
+Per category, strict pass counts at `60970c1e` and at `de4a9a10` are:
 
-| category | start passed | start failed | now passed | now failed | total |
+| category | passed at `60970c1e` | failed there | passed now | failed now | total |
 |---|---|---|---|---|---|
-| filters | 411 | 7 | 415 | 3 | 418 |
-| masking | 110 | 2 | 112 | 0 | 112 |
-| paint-servers | 167 | 4 | 171 | 0 | 171 |
-| painting | 303 | 23 | 326 | 0 | 326 |
-| shapes | 130 | 3 | 133 | 0 | 133 |
-| structure | 251 | 17 | 268 | 0 | 268 |
-| text | 411 | 5 | 416 | 0 | 416 |
+| filters | 415 | 3 | 418 | 0 | 418 |
+| masking | 112 | 0 | 112 | 0 | 112 |
+| paint-servers | 171 | 0 | 171 | 0 | 171 |
+| painting | 326 | 0 | 326 | 0 | 326 |
+| shapes | 133 | 0 | 133 | 0 | 133 |
+| structure | 268 | 0 | 268 | 0 | 268 |
+| text | 416 | 0 | 416 | 0 | 416 |
 | extra | 15 | 0 | 15 | 0 | 15 |
 
-This round raised the count from 1798 to 1856 in six steps.
+The round from 1798 to 1856 raised the count in six steps.
 Clipping curves to the target bounds before subdivision, as the
 old backend edge builder did, took it to 1844. Painting failures
 fell from 23 to 6 and structure failures from 17 to 1 in that step.
@@ -271,10 +258,10 @@ sampling and composite steps at an unchanged strict count of
 1851. No step lost a previously passing test. Each full strict
 run was compared against the starting head.
 
-Among the 3 failing tests, the mean of the per-test mean channel
-differences is 0.0013. The largest is the turbulence test at
-0.0024. The total count of differing pixels over the failing
-tests fell from 2127 at the starting head to 38.
+At `60970c1e`, among the 3 failing tests, the mean of the per-test mean
+channel differences is 0.0013. The largest is the turbulence test at
+0.0024. The total count of differing pixels over the failing tests was
+38 there, down from 2127 at `f470876`.
 
 The earlier fidelity work raised the strict pass count from 770 at
 `feb931ab` to 1388 at `e6c31e4b`. Supersampled coverage matching the
@@ -297,7 +284,7 @@ round lost a previously passing test on net. Two tests gained a
 one-pixel difference from the solid fill change and later passed
 again under the hairline walker.
 
-The round before this one raised the count from 1788 to 1798. Checking the pattern
+The round from 1788 to 1798 raised the count in three steps. Checking the pattern
 nearest downgrade on the f32 shader transform and clamping bicubic
 alpha took it to 1790, and also fixed one raster image test. Pad
 clamping of transformed filter layer samples took it to 1797.
@@ -306,25 +293,27 @@ colours kept in float, took it to 1798. No step in that round lost a
 previously passing test. Each full strict run was compared against
 the starting head, and no category gained a failing test.
 
-The remaining 3 failures are the complex-transform filter tests
-for feFlood, feImage and feTurbulence. Each renders a filtered
-layer through a skew or rotate transform and composites it back
-with bilinear sampling. The flood and image tests differ by one
-coverage step at a few layer edge pixels, 3 and 6 pixels in
-total. The turbulence test differs by 29 pixels in resampled
-noise detail, with a largest channel difference of 24. Painting,
-structure, masking, shapes, text and paint-servers now pass
-strict in full.
+The 3 failures at `60970c1e` were the complex-transform filter tests
+for feFlood, feImage and feTurbulence. Each renders a filtered layer
+through a skew or rotate transform and composites it back with bilinear
+sampling. The flood and image tests differed by one coverage step at a
+few layer edge pixels, 3 and 6 pixels in total, with a largest channel
+difference of 16. The turbulence test differed by 29 pixels in resampled
+noise detail, with a largest channel difference of 24.
 
-One small example from the earlier fork at commit `13e4834a`. A 300 by
-300 SVG with a rectangle, a circle, a translucent triangle and a stroked
-line renders to a PNG with sha256
-`3ab6c137fc516e741d41b645ad4115286467046383536a5252cb7560cc060ea1` upstream
-and `dfeb82a0c2f49bc50ccc1fdabbe3f0e164fa8f3019dc4dbddba1bdb924f2bc90`
-from the fork at that commit. Of 90,000 pixels, 898 differ by more than
-one step in some channel. The mean of the largest channel difference per
-pixel is 0.227. The largest straight-channel difference is 255 at pixels
-with alpha at most 2, where the premultiplied values differ by one step.
+The final round raised the count from 1856 to 1859 in two steps.
+Blending transformed layers in premultiplied f32 like the old pattern
+pipeline, instead of through 255-scaled f64 values and an FMA, took it
+to 1857 at `8de0464e` and cleared the 29 turbulence pixels. Clipping
+transformed layer coverage edges to the target rect like the old edge
+clipper, instead of clamping spans of unclipped edges, took it to 1859
+at `d13c95ca` and cleared the 3 flood pixels and the 6 feImage pixels.
+Those pixels sat on layer edges that extend past the canvas, where the
+clipped segment slope differs from the unclipped slope by one
+supersample step. No test, threshold or reference image changed in
+either step. The 3 known-diffs entries were removed at `de4a9a10` after
+the full strict run passed at 1859. Each full strict run was compared
+against the starting head, and no category gained a failing test.
 
 ### Reproduce the comparison
 
@@ -338,7 +327,7 @@ python3 bench/gen_corpus.py bench/corpus-generated
 python3 bench/bench.py \
   --upstream /path/to/upstream-resvg --fork /path/to/fork-resvg \
   --upstream-commit <upstream-sha> --fork-commit <fork-sha> \
-  --max-load1 2 \
+  --reps 7 --warmup 2 --max-load1 2 \
   --corpus bench/corpus-generated --out bench/results/<run-name>
 RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 ```
