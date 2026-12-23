@@ -54,8 +54,8 @@ impl Tile {
         let cx = x.max(0.0).min(ulp_sub(self.width as f32));
         let cy = y.max(0.0).min(ulp_sub(self.height as f32));
         let ix = (cx as i32).clamp(0, self.width as i32 - 1) as usize;
-        let iy = (cy as i32).clamp(0, self.height as i32 - 1) as usize;
-        let i = (iy * self.width as usize + ix) * 4;
+        let row = (cy as i32).clamp(0, self.height as i32 - 1) as usize;
+        let i = (row * self.width as usize + ix) * 4;
         [
             f32::from(self.data[i]) * FACTOR,
             f32::from(self.data[i + 1]) * FACTOR,

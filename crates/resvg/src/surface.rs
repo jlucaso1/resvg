@@ -370,8 +370,8 @@ fn layer_texel(data: &[u8], width: u32, height: u32, x: f32, y: f32) -> [f32; 4]
         .max(0.0)
         .min(f32::from_bits((height as f32).to_bits() - 1));
     let ix = (cx as i32).clamp(0, width as i32 - 1) as usize;
-    let iy = (cy as i32).clamp(0, height as i32 - 1) as usize;
-    let i = (iy * width as usize + ix) * 4;
+    let row = (cy as i32).clamp(0, height as i32 - 1) as usize;
+    let i = (row * width as usize + ix) * 4;
     [
         f32::from(data[i]) * FACTOR,
         f32::from(data[i + 1]) * FACTOR,

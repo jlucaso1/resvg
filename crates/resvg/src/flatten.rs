@@ -231,15 +231,15 @@ fn nfe_new(n: f32) -> Option<f32> {
     if n > 0.0 && n < 1.0 { Some(n) } else { None }
 }
 
-fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<f32> {
-    if numer < 0.0 {
-        numer = -numer;
+fn valid_unit_divide(mut number: f32, mut denom: f32) -> Option<f32> {
+    if number < 0.0 {
+        number = -number;
         denom = -denom;
     }
-    if denom == 0.0 || numer == 0.0 || numer >= denom {
+    if denom == 0.0 || number == 0.0 || number >= denom {
         return None;
     }
-    let r = numer / denom;
+    let r = number / denom;
     nfe_new(r)
 }
 
