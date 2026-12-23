@@ -68,6 +68,32 @@ fn stroke_path(
     if max_scale <= 0.0 || !max_scale.is_finite() {
         return None;
     }
+    let aa = path.rendering_mode().use_shape_antialiasing();
+    let hairline = aa && is_hairline(ts, f64::from(stroke.width().get()));
+    if stroke.dasharray().is_none() {
+        // Stroke the original segments and fill the outline
+        // curves in device space, as the old backend did.
+        // Dashed strokes keep the polyline path below.
+        let res_scale = crate::curve_stroke::compute_resolution_scale(transform);
+        let outline = crate::curve_stroke::stroke_outline(
+            path.data(),
+            stroke.width().get(),
+            stroke.linecap(),
+            stroke.linejoin(),
+            stroke.miterlimit().get(),
+            res_scale,
+        )?;
+        let polys = flatten_path_tiny(&outline, ts);
+        draw_polygons(
+            surface,
+            &polys,
+            usvg::FillRule::NonZero,
+            aa,
+            hairline,
+            &paint,
+        );
+        return Some(());
+    }
     let user_polys = flatten_path(path.data(), Affine::IDENTITY, FLATTEN_TOLERANCE / max_scale);
     let params = StrokeParams {
         width: f64::from(stroke.width().get()),
@@ -87,12 +113,11 @@ fn stroke_path(
             sub
         })
         .collect();
-    let aa = path.rendering_mode().use_shape_antialiasing();
     // Tiny-skia draws strokes at most one device pixel wide with
     // its hairline walker. Exact area coverage of the outline
     // matches that walker where supersampled outline coverage
     // does not, so hairline strokes take the exact path below.
-    let hairline = aa && is_hairline(ts, params.width);
+    debug_assert_eq!(hairline, aa && is_hairline(ts, params.width));
 
     draw_polygons(
         surface,
@@ -117,9 +142,7 @@ fn draw_polygons(
     exact: bool,
     paint: &Paint,
 ) {
-    if paint.is_sampled()
-        || matches!(paint, Paint::Linear { .. } | Paint::Radial { .. })
-    {
+    if paint.is_sampled() || matches!(paint, Paint::Linear { .. } | Paint::Radial { .. }) {
         let (width, height) = (surface.width(), surface.height());
         if exact {
             fill_polygons_sampled_exact(surface.data_mut(), width, height, polys, rule, paint);

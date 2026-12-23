@@ -1,0 +1,2965 @@
+// Curve stroking following the Skia stroke algorithm (SkStroke)
+// as implemented by the tiny-skia-path stroker, reimplemented
+// against fork-owned point types. The previous backend stroked
+// flattened polylines. This stroker works on the original
+// segments, so curved stroke outlines match the reference
+// geometry, including its quad and cubic offset approximations.
+
+use std::ops::{Add, Mul, Neg, Sub};
+
+const SCALAR_NEARLY_ZERO: f32 = 1.0 / (1 << 12) as f32;
+const SCALAR_ROOT_2_OVER_2: f32 = 0.707106781;
+const FLOAT_PI: f32 = 3.14159265;
+
+trait StrokeScalar: Copy {
+    fn half(self) -> Self;
+    fn sqr(self) -> Self;
+    fn invert(self) -> Self;
+    fn bound(self, min: Self, max: Self) -> Self;
+    fn is_nearly_zero(self) -> bool;
+    fn is_nearly_zero_within_tolerance(self, tolerance: Self) -> bool;
+}
+
+impl StrokeScalar for f32 {
+    fn half(self) -> f32 {
+        self * 0.5
+    }
+
+    fn sqr(self) -> f32 {
+        self * self
+    }
+
+    fn invert(self) -> f32 {
+        1.0 / self
+    }
+
+    fn bound(self, min: f32, max: f32) -> f32 {
+        max.min(self).max(min)
+    }
+
+    fn is_nearly_zero(self) -> bool {
+        self.is_nearly_zero_within_tolerance(SCALAR_NEARLY_ZERO)
+    }
+
+    fn is_nearly_zero_within_tolerance(self, tolerance: f32) -> bool {
+        self.abs() <= tolerance
+    }
+}
+
+/// A value clamped to 0..=1.
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
+struct NF(f32);
+
+impl NF {
+    const ZERO: Self = NF(0.0);
+    const ONE: Self = NF(1.0);
+
+    fn new(v: f32) -> Option<Self> {
+        if v.is_finite() && (0.0..=1.0).contains(&v) {
+            Some(NF(v))
+        } else {
+            None
+        }
+    }
+
+    fn new_clamped(v: f32) -> Self {
+        NF(v.bound(0.0, 1.0))
+    }
+
+    fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl PartialOrd for NF {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(
+            self.0
+                .partial_cmp(&other.0)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+    }
+}
+
+/// A value strictly inside 0..1.
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
+struct NFE(f32);
+
+impl NFE {
+    const ANY: Self = Self::HALF;
+    const HALF: Self = NFE(0.5);
+
+    fn new(n: f32) -> Option<Self> {
+        if n > 0.0 && n < 1.0 && n.is_finite() {
+            Some(NFE(n))
+        } else {
+            None
+        }
+    }
+
+    fn new_bounded(n: f32) -> Self {
+        NFE(n.bound(f32::EPSILON, 1.0 - f32::EPSILON))
+    }
+
+    fn get(self) -> f32 {
+        self.0
+    }
+
+    fn to_normalized(self) -> NF {
+        NF(self.0)
+    }
+}
+
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
+struct Pt {
+    x: f32,
+    y: f32,
+}
+
+impl Pt {
+    fn from_xy(x: f32, y: f32) -> Self {
+        Pt { x, y }
+    }
+
+    fn zero() -> Self {
+        Pt { x: 0.0, y: 0.0 }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.x == 0.0 && self.y == 0.0
+    }
+
+    fn is_finite(&self) -> bool {
+        (self.x * self.y).is_finite()
+    }
+
+    fn almost_equal(&self, other: Pt) -> bool {
+        !(*self - other).can_normalize()
+    }
+
+    fn equals_within_tolerance(&self, other: Pt, tolerance: f32) -> bool {
+        (self.x - other.x).is_nearly_zero_within_tolerance(tolerance)
+            && (self.y - other.y).is_nearly_zero_within_tolerance(tolerance)
+    }
+
+    fn normalize(&mut self) -> bool {
+        self.set_length_from(self.x, self.y, 1.0)
+    }
+
+    fn set_normalize(&mut self, x: f32, y: f32) -> bool {
+        self.set_length_from(x, y, 1.0)
+    }
+
+    fn can_normalize(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && (self.x != 0.0 || self.y != 0.0)
+    }
+
+    fn length(&self) -> f32 {
+        let mag2 = self.x * self.x + self.y * self.y;
+        if mag2.is_finite() {
+            mag2.sqrt()
+        } else {
+            let xx = f64::from(self.x);
+            let yy = f64::from(self.y);
+            (xx * xx + yy * yy).sqrt() as f32
+        }
+    }
+
+    fn set_length(&mut self, length: f32) -> bool {
+        self.set_length_from(self.x, self.y, length)
+    }
+
+    fn set_length_from(&mut self, x: f32, y: f32, length: f32) -> bool {
+        set_point_length(self, x, y, length)
+    }
+
+    fn dot(&self, other: Pt) -> f32 {
+        self.x * other.x + self.y * other.y
+    }
+
+    fn cross(&self, other: Pt) -> f32 {
+        self.x * other.y - self.y * other.x
+    }
+
+    fn distance_to_sqd(&self, pt: Pt) -> f32 {
+        let dx = self.x - pt.x;
+        let dy = self.y - pt.y;
+        dx * dx + dy * dy
+    }
+
+    fn length_sqd(&self) -> f32 {
+        self.dot(*self)
+    }
+
+    fn scale(&mut self, scale: f32) {
+        self.x *= scale;
+        self.y *= scale;
+    }
+
+    fn scaled(&self, scale: f32) -> Self {
+        Pt::from_xy(self.x * scale, self.y * scale)
+    }
+
+    fn swap_coords(&mut self) {
+        std::mem::swap(&mut self.x, &mut self.y);
+    }
+
+    fn rotate_cw(&mut self) {
+        self.swap_coords();
+        self.x = -self.x;
+    }
+
+    fn rotate_ccw(&mut self) {
+        self.swap_coords();
+        self.y = -self.y;
+    }
+}
+
+fn set_point_length(pt: &mut Pt, mut x: f32, mut y: f32, length: f32) -> bool {
+    let xx = f64::from(x);
+    let yy = f64::from(y);
+    let dmag = (xx * xx + yy * yy).sqrt();
+    let dscale = f64::from(length) / dmag;
+    x *= dscale as f32;
+    y *= dscale as f32;
+
+    if !x.is_finite() || !y.is_finite() || (x == 0.0 && y == 0.0) {
+        *pt = Pt::zero();
+        return false;
+    }
+
+    *pt = Pt::from_xy(x, y);
+    true
+}
+
+impl Neg for Pt {
+    type Output = Pt;
+
+    fn neg(self) -> Pt {
+        Pt {
+            x: -self.x,
+            y: -self.y,
+        }
+    }
+}
+
+impl Add for Pt {
+    type Output = Pt;
+
+    fn add(self, other: Pt) -> Pt {
+        Pt::from_xy(self.x + other.x, self.y + other.y)
+    }
+}
+
+impl Sub for Pt {
+    type Output = Pt;
+
+    fn sub(self, other: Pt) -> Pt {
+        Pt::from_xy(self.x - other.x, self.y - other.y)
+    }
+}
+
+impl Mul<Pt> for Pt {
+    type Output = Pt;
+
+    fn mul(self, other: Pt) -> Pt {
+        Pt::from_xy(self.x * other.x, self.y * other.y)
+    }
+}
+
+impl Mul<f32> for Pt {
+    type Output = Pt;
+
+    fn mul(self, scale: f32) -> Pt {
+        Pt::from_xy(self.x * scale, self.y * scale)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum Seg {
+    MoveTo(Pt),
+    LineTo(Pt),
+    QuadTo(Pt, Pt),
+    CubicTo(Pt, Pt, Pt),
+    Close,
+}
+
+#[derive(Clone)]
+struct SegIter<'a> {
+    segs: &'a [Seg],
+    verb_index: usize,
+    is_auto_close: bool,
+    last_move_to: Pt,
+    last_point: Pt,
+}
+
+impl<'a> SegIter<'a> {
+    fn new(segs: &'a [Seg]) -> Self {
+        SegIter {
+            segs,
+            verb_index: 0,
+            is_auto_close: false,
+            last_move_to: Pt::zero(),
+            last_point: Pt::zero(),
+        }
+    }
+
+    fn auto_close(&mut self) -> Seg {
+        if self.is_auto_close && self.last_point != self.last_move_to {
+            self.verb_index -= 1;
+            Seg::LineTo(self.last_move_to)
+        } else {
+            Seg::Close
+        }
+    }
+
+    fn has_valid_tangent(&self) -> bool {
+        let mut iter = self.clone();
+        while let Some(segment) = iter.next() {
+            match segment {
+                Seg::MoveTo(_) => return false,
+                Seg::LineTo(p) => {
+                    if iter.last_point == p {
+                        continue;
+                    }
+                    return true;
+                }
+                Seg::QuadTo(p1, p2) => {
+                    if iter.last_point == p1 && iter.last_point == p2 {
+                        continue;
+                    }
+                    return true;
+                }
+                Seg::CubicTo(p1, p2, p3) => {
+                    if iter.last_point == p1 && iter.last_point == p2 && iter.last_point == p3 {
+                        continue;
+                    }
+                    return true;
+                }
+                Seg::Close => return false,
+            }
+        }
+        false
+    }
+}
+
+impl Iterator for SegIter<'_> {
+    type Item = Seg;
+
+    fn next(&mut self) -> Option<Seg> {
+        if self.verb_index < self.segs.len() {
+            let seg = self.segs[self.verb_index];
+            self.verb_index += 1;
+            match seg {
+                Seg::MoveTo(p) => {
+                    self.last_move_to = p;
+                    self.last_point = p;
+                    Some(seg)
+                }
+                Seg::LineTo(p) => {
+                    self.last_point = p;
+                    Some(seg)
+                }
+                Seg::QuadTo(_, p2) => {
+                    self.last_point = p2;
+                    Some(seg)
+                }
+                Seg::CubicTo(_, _, p3) => {
+                    self.last_point = p3;
+                    Some(seg)
+                }
+                Seg::Close => {
+                    let seg = self.auto_close();
+                    self.last_point = self.last_move_to;
+                    Some(seg)
+                }
+            }
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Verb {
+    Move,
+    Line,
+    Quad,
+    Cubic,
+    Close,
+}
+
+#[derive(Default)]
+struct Builder {
+    verbs: Vec<Verb>,
+    points: Vec<Pt>,
+    last_move_to_index: usize,
+    move_to_required: bool,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Builder {
+            move_to_required: true,
+            ..Builder::default()
+        }
+    }
+
+    fn clear(&mut self) {
+        self.verbs.clear();
+        self.points.clear();
+        self.last_move_to_index = 0;
+        self.move_to_required = true;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.verbs.is_empty()
+    }
+
+    fn move_to(&mut self, x: f32, y: f32) {
+        if let Some(Verb::Move) = self.verbs.last() {
+            let last_idx = self.points.len() - 1;
+            self.points[last_idx] = Pt::from_xy(x, y);
+        } else {
+            self.last_move_to_index = self.points.len();
+            self.move_to_required = false;
+            self.verbs.push(Verb::Move);
+            self.points.push(Pt::from_xy(x, y));
+        }
+    }
+
+    fn inject_move_to_if_needed(&mut self) {
+        if self.move_to_required {
+            match self.points.get(self.last_move_to_index).copied() {
+                Some(p) => self.move_to(p.x, p.y),
+                None => self.move_to(0.0, 0.0),
+            }
+        }
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.inject_move_to_if_needed();
+        self.verbs.push(Verb::Line);
+        self.points.push(Pt::from_xy(x, y));
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.inject_move_to_if_needed();
+        self.verbs.push(Verb::Quad);
+        self.points.push(Pt::from_xy(x1, y1));
+        self.points.push(Pt::from_xy(x, y));
+    }
+
+    fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.inject_move_to_if_needed();
+        self.verbs.push(Verb::Cubic);
+        self.points.push(Pt::from_xy(x1, y1));
+        self.points.push(Pt::from_xy(x2, y2));
+        self.points.push(Pt::from_xy(x, y));
+    }
+
+    fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, weight: f32) {
+        if !(weight > 0.0) {
+            self.line_to(x, y);
+        } else if !weight.is_finite() {
+            self.line_to(x1, y1);
+            self.line_to(x, y);
+        } else if weight == 1.0 {
+            self.quad_to(x1, y1, x, y);
+        } else {
+            self.inject_move_to_if_needed();
+            let last = self.last_point().unwrap();
+            let quadder =
+                AutoConicToQuads::compute(last, Pt::from_xy(x1, y1), Pt::from_xy(x, y), weight);
+            if let Some(quadder) = quadder {
+                let mut offset = 1;
+                for _ in 0..quadder.len {
+                    let pt1 = quadder.points[offset];
+                    let pt2 = quadder.points[offset + 1];
+                    self.quad_to(pt1.x, pt1.y, pt2.x, pt2.y);
+                    offset += 2;
+                }
+            }
+        }
+    }
+
+    fn conic_points_to(&mut self, pt1: Pt, pt2: Pt, weight: f32) {
+        self.conic_to(pt1.x, pt1.y, pt2.x, pt2.y, weight);
+    }
+
+    fn close(&mut self) {
+        if !self.verbs.is_empty() && self.verbs.last() != Some(&Verb::Close) {
+            self.verbs.push(Verb::Close);
+        }
+        self.move_to_required = true;
+    }
+
+    fn last_point(&self) -> Option<Pt> {
+        self.points.last().copied()
+    }
+
+    fn set_last_point(&mut self, pt: Pt) {
+        match self.points.last_mut() {
+            Some(last) => *last = pt,
+            None => self.move_to(pt.x, pt.y),
+        }
+    }
+
+    fn is_zero_length_since_point(&self, start_pt_index: usize) -> bool {
+        let count = self.points.len() - start_pt_index;
+        if count < 2 {
+            return true;
+        }
+        let first = self.points[start_pt_index];
+        for i in 1..count {
+            if first != self.points[start_pt_index + i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_oval(&mut self, left: f32, top: f32, right: f32, bottom: f32) {
+        let cx = left.half() + right.half();
+        let cy = top.half() + bottom.half();
+        let oval_points = [
+            Pt::from_xy(cx, bottom),
+            Pt::from_xy(left, cy),
+            Pt::from_xy(cx, top),
+            Pt::from_xy(right, cy),
+        ];
+        let rect_points = [
+            Pt::from_xy(right, bottom),
+            Pt::from_xy(left, bottom),
+            Pt::from_xy(left, top),
+            Pt::from_xy(right, top),
+        ];
+        self.move_to(oval_points[3].x, oval_points[3].y);
+        for (p1, p2) in rect_points.iter().zip(oval_points.iter()) {
+            self.conic_points_to(*p1, *p2, SCALAR_ROOT_2_OVER_2);
+        }
+        self.close();
+    }
+
+    fn push_circle(&mut self, x: f32, y: f32, r: f32) {
+        if let Some(rect) = usvg::Rect::from_xywh(x - r, y - r, r + r, r + r) {
+            self.push_oval(rect.left(), rect.top(), rect.right(), rect.bottom());
+        }
+    }
+
+    fn push_path_builder(&mut self, other: &Builder) {
+        if other.is_empty() {
+            return;
+        }
+        if self.last_move_to_index != 0 {
+            self.last_move_to_index = self.points.len() + other.last_move_to_index;
+        }
+        self.verbs.extend_from_slice(&other.verbs);
+        self.points.extend_from_slice(&other.points);
+    }
+
+    fn reverse_path_to(&mut self, other: &Builder) {
+        if other.is_empty() {
+            return;
+        }
+        debug_assert_eq!(other.verbs[0], Verb::Move);
+        let mut points_offset = other.points.len() - 1;
+        for verb in other.verbs.iter().rev() {
+            match verb {
+                Verb::Move => break,
+                Verb::Line => {
+                    let pt = other.points[points_offset - 1];
+                    points_offset -= 1;
+                    self.line_to(pt.x, pt.y);
+                }
+                Verb::Quad => {
+                    let pt1 = other.points[points_offset - 1];
+                    let pt2 = other.points[points_offset - 2];
+                    points_offset -= 2;
+                    self.quad_to(pt1.x, pt1.y, pt2.x, pt2.y);
+                }
+                Verb::Cubic => {
+                    let pt1 = other.points[points_offset - 1];
+                    let pt2 = other.points[points_offset - 2];
+                    let pt3 = other.points[points_offset - 3];
+                    points_offset -= 3;
+                    self.cubic_to(pt1.x, pt1.y, pt2.x, pt2.y, pt3.x, pt3.y);
+                }
+                Verb::Close => {}
+            }
+        }
+    }
+
+    fn finish_segments(&self) -> Vec<Seg> {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        for verb in &self.verbs {
+            match verb {
+                Verb::Move => {
+                    out.push(Seg::MoveTo(self.points[idx]));
+                    idx += 1;
+                }
+                Verb::Line => {
+                    out.push(Seg::LineTo(self.points[idx]));
+                    idx += 1;
+                }
+                Verb::Quad => {
+                    out.push(Seg::QuadTo(self.points[idx], self.points[idx + 1]));
+                    idx += 2;
+                }
+                Verb::Cubic => {
+                    out.push(Seg::CubicTo(
+                        self.points[idx],
+                        self.points[idx + 1],
+                        self.points[idx + 2],
+                    ));
+                    idx += 3;
+                }
+                Verb::Close => out.push(Seg::Close),
+            }
+        }
+        out
+    }
+}
+
+fn interp(v0: Pt, v1: Pt, t: f32) -> Pt {
+    v0 + (v1 - v0) * t
+}
+
+fn times_2(value: Pt) -> Pt {
+    value + value
+}
+
+#[derive(Clone, Copy, Default)]
+struct QuadCoeff {
+    a: Pt,
+    b: Pt,
+    c: Pt,
+}
+
+impl QuadCoeff {
+    fn from_points(points: &[Pt; 3]) -> Self {
+        let c = points[0];
+        let b = times_2(points[1] - c);
+        let a = points[2] - times_2(points[1]) + c;
+        QuadCoeff { a, b, c }
+    }
+
+    fn eval(&self, t: f32) -> Pt {
+        (self.a * t + self.b) * t + self.c
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CubicCoeff {
+    a: Pt,
+    b: Pt,
+    c: Pt,
+    d: Pt,
+}
+
+impl CubicCoeff {
+    fn from_points(points: &[Pt; 4]) -> Self {
+        let (p0, p1, p2, p3) = (points[0], points[1], points[2], points[3]);
+        CubicCoeff {
+            a: p3 + (p1 - p2) * 3.0 - p0,
+            b: (p2 - times_2(p1) + p0) * 3.0,
+            c: (p1 - p0) * 3.0,
+            d: p0,
+        }
+    }
+
+    fn eval(&self, t: f32) -> Pt {
+        ((self.a * t + self.b) * t + self.c) * t + self.d
+    }
+}
+
+fn new_t_values() -> [NFE; 3] {
+    [NFE::ANY; 3]
+}
+
+fn find_unit_quad_roots(a: f32, b: f32, c: f32, roots: &mut [NFE; 3]) -> usize {
+    if a == 0.0 {
+        if let Some(r) = valid_unit_divide(-c, b) {
+            roots[0] = r;
+            return 1;
+        } else {
+            return 0;
+        }
+    }
+
+    let mut dr = f64::from(b) * f64::from(b) - 4.0 * f64::from(a) * f64::from(c);
+    if dr < 0.0 {
+        return 0;
+    }
+    dr = dr.sqrt();
+    let r = dr as f32;
+    if !r.is_finite() {
+        return 0;
+    }
+
+    let q = if b < 0.0 {
+        -(b - r) / 2.0
+    } else {
+        -(b + r) / 2.0
+    };
+
+    let mut roots_offset = 0;
+    if let Some(r) = valid_unit_divide(q, a) {
+        roots[roots_offset] = r;
+        roots_offset += 1;
+    }
+    if let Some(r) = valid_unit_divide(c, q) {
+        roots[roots_offset] = r;
+        roots_offset += 1;
+    }
+
+    if roots_offset == 2 {
+        if roots[0].get() > roots[1].get() {
+            roots.swap(0, 1);
+        } else if roots[0] == roots[1] {
+            roots_offset -= 1;
+        }
+    }
+    roots_offset
+}
+
+fn chop_cubic_at2(src: &[Pt; 4], t: NFE, dst: &mut [Pt]) {
+    let tt = t.get();
+    let ab = interp(src[0], src[1], tt);
+    let bc = interp(src[1], src[2], tt);
+    let cd = interp(src[2], src[3], tt);
+    let abc = interp(ab, bc, tt);
+    let bcd = interp(bc, cd, tt);
+    let abcd = interp(abc, bcd, tt);
+    dst[0] = src[0];
+    dst[1] = ab;
+    dst[2] = abc;
+    dst[3] = abcd;
+    dst[4] = bcd;
+    dst[5] = cd;
+    dst[6] = src[3];
+}
+
+fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<NFE> {
+    if numer < 0.0 {
+        numer = -numer;
+        denom = -denom;
+    }
+    if denom == 0.0 || numer == 0.0 || numer >= denom {
+        return None;
+    }
+    NFE::new(numer / denom)
+}
+
+fn find_quad_max_curvature(src: &[Pt; 3]) -> NF {
+    let ax = src[1].x - src[0].x;
+    let ay = src[1].y - src[0].y;
+    let bx = src[0].x - src[1].x - src[1].x + src[2].x;
+    let by = src[0].y - src[1].y - src[1].y + src[2].y;
+
+    let mut numer = -(ax * bx + ay * by);
+    let mut denom = bx * bx + by * by;
+    if denom < 0.0 {
+        numer = -numer;
+        denom = -denom;
+    }
+
+    if numer <= 0.0 {
+        return NF::ZERO;
+    }
+    if numer >= denom {
+        return NF::ONE;
+    }
+    NF::new(numer / denom).unwrap()
+}
+
+fn eval_quad_at(src: &[Pt; 3], t: NF) -> Pt {
+    QuadCoeff::from_points(src).eval(t.get())
+}
+
+fn eval_quad_tangent_at(src: &[Pt; 3], tol: NF) -> Pt {
+    if (tol == NF::ZERO && src[0] == src[1]) || (tol == NF::ONE && src[1] == src[2]) {
+        return src[2] - src[0];
+    }
+    let b = src[1] - src[0];
+    let a = src[2] - src[1] - b;
+    let t = a * tol.get() + b;
+    times_2(t)
+}
+
+fn find_cubic_max_curvature<'a>(src: &[Pt; 4], t_values: &'a mut [NF; 3]) -> &'a [NF] {
+    let mut coeff_x = formulate_f1_dot_f2(&[src[0].x, src[1].x, src[2].x, src[3].x]);
+    let coeff_y = formulate_f1_dot_f2(&[src[0].y, src[1].y, src[2].y, src[3].y]);
+    for i in 0..4 {
+        coeff_x[i] += coeff_y[i];
+    }
+    let len = solve_cubic_poly(&coeff_x, t_values);
+    &t_values[0..len]
+}
+
+fn formulate_f1_dot_f2(src: &[f32; 4]) -> [f32; 4] {
+    let a = src[1] - src[0];
+    let b = src[2] - 2.0 * src[1] + src[0];
+    let c = src[3] + 3.0 * (src[1] - src[2]) - src[0];
+    [c * c, 3.0 * b * c, 2.0 * b * b + c * a, a * b]
+}
+
+fn solve_cubic_poly(coeff: &[f32; 4], t_values: &mut [NF; 3]) -> usize {
+    if coeff[0].is_nearly_zero() {
+        let mut tmp_t = new_t_values();
+        let count = find_unit_quad_roots(coeff[1], coeff[2], coeff[3], &mut tmp_t);
+        for i in 0..count {
+            t_values[i] = tmp_t[i].to_normalized();
+        }
+        return count;
+    }
+
+    let inva = coeff[0].invert();
+    let a = coeff[1] * inva;
+    let b = coeff[2] * inva;
+    let c = coeff[3] * inva;
+
+    let q = (a * a - b * 3.0) / 9.0;
+    let r = (2.0 * a * a * a - 9.0 * a * b + 27.0 * c) / 54.0;
+
+    let q3 = q * q * q;
+    let r2_minus_q3 = r * r - q3;
+    let adiv3 = a / 3.0;
+
+    if r2_minus_q3 < 0.0 {
+        let theta = (r / q3.sqrt()).bound(-1.0, 1.0).acos();
+        let neg2_root_q = -2.0 * q.sqrt();
+
+        t_values[0] = NF::new_clamped(neg2_root_q * (theta / 3.0).cos() - adiv3);
+        t_values[1] = NF::new_clamped(neg2_root_q * ((theta + 2.0 * FLOAT_PI) / 3.0).cos() - adiv3);
+        t_values[2] = NF::new_clamped(neg2_root_q * ((theta - 2.0 * FLOAT_PI) / 3.0).cos() - adiv3);
+
+        sort_array3(t_values);
+        collapse_duplicates3(t_values)
+    } else {
+        let mut a = r.abs() + r2_minus_q3.sqrt();
+        a = scalar_cube_root(a);
+        if r > 0.0 {
+            a = -a;
+        }
+        if a != 0.0 {
+            a += q / a;
+        }
+        t_values[0] = NF::new_clamped(a - adiv3);
+        1
+    }
+}
+
+fn sort_array3(array: &mut [NF; 3]) {
+    if array[0] > array[1] {
+        array.swap(0, 1);
+    }
+    if array[1] > array[2] {
+        array.swap(1, 2);
+    }
+    if array[0] > array[1] {
+        array.swap(0, 1);
+    }
+}
+
+fn collapse_duplicates3(array: &mut [NF; 3]) -> usize {
+    let mut len = 3;
+    if array[1] == array[2] {
+        len = 2;
+    }
+    if array[0] == array[1] {
+        len = 1;
+    }
+    len
+}
+
+fn scalar_cube_root(x: f32) -> f32 {
+    x.powf(0.3333333)
+}
+
+fn eval_cubic_pos_at(src: &[Pt; 4], t: NF) -> Pt {
+    CubicCoeff::from_points(src).eval(t.get())
+}
+
+fn eval_cubic_tangent_at(src: &[Pt; 4], t: NF) -> Pt {
+    if (t.get() == 0.0 && src[0] == src[1]) || (t.get() == 1.0 && src[2] == src[3]) {
+        let mut tangent = if t.get() == 0.0 {
+            src[2] - src[0]
+        } else {
+            src[3] - src[1]
+        };
+        if tangent.x == 0.0 && tangent.y == 0.0 {
+            tangent = src[3] - src[0];
+        }
+        tangent
+    } else {
+        eval_cubic_derivative(src, t)
+    }
+}
+
+fn eval_cubic_derivative(src: &[Pt; 4], t: NF) -> Pt {
+    let coeff = QuadCoeff {
+        a: src[3] + (src[1] - src[2]) * 3.0 - src[0],
+        b: times_2(src[2] - times_2(src[1]) + src[0]),
+        c: src[1] - src[0],
+    };
+    coeff.eval(t.get())
+}
+
+fn find_cubic_inflections<'a>(src: &[Pt; 4], t_values: &'a mut [NFE; 3]) -> &'a [NFE] {
+    let ax = src[1].x - src[0].x;
+    let ay = src[1].y - src[0].y;
+    let bx = src[2].x - 2.0 * src[1].x + src[0].x;
+    let by = src[2].y - 2.0 * src[1].y + src[0].y;
+    let cx = src[3].x + 3.0 * (src[1].x - src[2].x) - src[0].x;
+    let cy = src[3].y + 3.0 * (src[1].y - src[2].y) - src[0].y;
+
+    let len = find_unit_quad_roots(
+        bx * cy - by * cx,
+        ax * cy - ay * cx,
+        ax * by - ay * bx,
+        t_values,
+    );
+    &t_values[0..len]
+}
+
+fn find_cubic_cusp(src: &[Pt; 4]) -> Option<NFE> {
+    if src[0] == src[1] {
+        return None;
+    }
+    if src[2] == src[3] {
+        return None;
+    }
+    if on_same_side(src, 0, 2) || on_same_side(src, 2, 0) {
+        return None;
+    }
+    let mut t_values = [NF::ZERO; 3];
+    let max_curvature = find_cubic_max_curvature(src, &mut t_values).to_vec();
+    for test_t in max_curvature {
+        if 0.0 >= test_t.get() || test_t.get() >= 1.0 {
+            continue;
+        }
+        let d_pt = eval_cubic_derivative(src, test_t);
+        let d_pt_magnitude = d_pt.length_sqd();
+        let precision = calc_cubic_precision(src);
+        if d_pt_magnitude < precision {
+            return Some(NFE::new_bounded(test_t.get()));
+        }
+    }
+    None
+}
+
+fn on_same_side(src: &[Pt; 4], test_index: usize, line_index: usize) -> bool {
+    let origin = src[line_index];
+    let line = src[line_index + 1] - origin;
+    let mut crosses = [0.0, 0.0];
+    for index in 0..2 {
+        let test_line = src[test_index + index] - origin;
+        crosses[index] = line.cross(test_line);
+    }
+    crosses[0] * crosses[1] >= 0.0
+}
+
+fn calc_cubic_precision(src: &[Pt; 4]) -> f32 {
+    (src[1].distance_to_sqd(src[0])
+        + src[2].distance_to_sqd(src[1])
+        + src[3].distance_to_sqd(src[2]))
+        * 1e-8
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum PathDirection {
+    CW,
+    CCW,
+}
+
+#[derive(Copy, Clone, Default, Debug)]
+struct Conic {
+    points: [Pt; 3],
+    weight: f32,
+}
+
+impl Conic {
+    fn new(pt0: Pt, pt1: Pt, pt2: Pt, weight: f32) -> Self {
+        Conic {
+            points: [pt0, pt1, pt2],
+            weight,
+        }
+    }
+
+    fn from_points(points: &[Pt], weight: f32) -> Self {
+        Conic {
+            points: [points[0], points[1], points[2]],
+            weight,
+        }
+    }
+
+    fn compute_quad_pow2(&self, tolerance: f32) -> Option<u8> {
+        if tolerance < 0.0 || !tolerance.is_finite() {
+            return None;
+        }
+        if !self.points[0].is_finite() || !self.points[1].is_finite() || !self.points[2].is_finite()
+        {
+            return None;
+        }
+        const MAX_CONIC_TO_QUAD_POW2: usize = 4;
+        let a = self.weight - 1.0;
+        let k = a / (4.0 * (2.0 + a));
+        let x = k * (self.points[0].x - 2.0 * self.points[1].x + self.points[2].x);
+        let y = k * (self.points[0].y - 2.0 * self.points[1].y + self.points[2].y);
+
+        let mut error = (x * x + y * y).sqrt();
+        let mut pow2 = 0;
+        for _ in 0..MAX_CONIC_TO_QUAD_POW2 {
+            if error <= tolerance {
+                break;
+            }
+            error *= 0.25;
+            pow2 += 1;
+        }
+        Some(pow2.max(1))
+    }
+
+    fn chop_into_quads_pow2(&self, pow2: u8, points: &mut [Pt]) -> u8 {
+        debug_assert!(pow2 < 5);
+        points[0] = self.points[0];
+        subdivide(self, &mut points[1..], pow2);
+        let quad_count = 1 << pow2;
+        let pt_count = 2 * quad_count + 1;
+        if points.iter().take(pt_count).any(|n| !n.is_finite()) {
+            for p in points.iter_mut().take(pt_count - 1).skip(1) {
+                *p = self.points[1];
+            }
+        }
+        1 << pow2
+    }
+
+    fn chop(&self) -> (Conic, Conic) {
+        let scale = (1.0 + self.weight).invert();
+        let new_w = subdivide_weight_value(self.weight);
+
+        let p0 = self.points[0];
+        let p1 = self.points[1];
+        let p2 = self.points[2];
+
+        let wp1 = p1 * self.weight;
+        let m = (p0 + times_2(wp1) + p2) * scale * 0.5;
+        let mut m_pt = m;
+        if !m_pt.is_finite() {
+            let w_d = f64::from(self.weight);
+            let w_2 = w_d * 2.0;
+            let scale_half = 1.0 / (1.0 + w_d) * 0.5;
+            m_pt.x = ((f64::from(self.points[0].x)
+                + w_2 * f64::from(self.points[1].x)
+                + f64::from(self.points[2].x))
+                * scale_half) as f32;
+            m_pt.y = ((f64::from(self.points[0].y)
+                + w_2 * f64::from(self.points[1].y)
+                + f64::from(self.points[2].y))
+                * scale_half) as f32;
+        }
+
+        (
+            Conic {
+                points: [self.points[0], (p0 + wp1) * scale, m_pt],
+                weight: new_w,
+            },
+            Conic {
+                points: [m_pt, (wp1 + p2) * scale, self.points[2]],
+                weight: new_w,
+            },
+        )
+    }
+
+    fn build_unit_arc(
+        u_start: Pt,
+        u_stop: Pt,
+        dir: PathDirection,
+        user_transform: usvg::Transform,
+        dst: &mut [Conic; 5],
+    ) -> Option<&[Conic]> {
+        let x = u_start.dot(u_stop);
+        let mut y = u_start.cross(u_stop);
+
+        let abs_y = y.abs();
+
+        if abs_y <= SCALAR_NEARLY_ZERO
+            && x > 0.0
+            && ((y >= 0.0 && dir == PathDirection::CW) || (y <= 0.0 && dir == PathDirection::CCW))
+        {
+            return None;
+        }
+
+        if dir == PathDirection::CCW {
+            y = -y;
+        }
+
+        let mut quadrant = 0;
+        if y == 0.0 {
+            quadrant = 2;
+        } else if x == 0.0 {
+            quadrant = if y > 0.0 { 1 } else { 3 };
+        } else {
+            if y < 0.0 {
+                quadrant += 2;
+            }
+            if (x < 0.0) != (y < 0.0) {
+                quadrant += 1;
+            }
+        }
+
+        let quadrant_points = [
+            Pt::from_xy(1.0, 0.0),
+            Pt::from_xy(1.0, 1.0),
+            Pt::from_xy(0.0, 1.0),
+            Pt::from_xy(-1.0, 1.0),
+            Pt::from_xy(-1.0, 0.0),
+            Pt::from_xy(-1.0, -1.0),
+            Pt::from_xy(0.0, -1.0),
+            Pt::from_xy(1.0, -1.0),
+        ];
+
+        const QUADRANT_WEIGHT: f32 = SCALAR_ROOT_2_OVER_2;
+
+        let mut conic_count = quadrant;
+        for i in 0..conic_count {
+            dst[i] = Conic::from_points(&quadrant_points[i * 2..], QUADRANT_WEIGHT);
+        }
+
+        let final_pt = Pt::from_xy(x, y);
+        let last_q = quadrant_points[quadrant * 2];
+        let dot = last_q.dot(final_pt);
+
+        if dot < 1.0 {
+            let mut off_curve = Pt::from_xy(last_q.x + x, last_q.y + y);
+            let cos_theta_over_2 = ((1.0 + dot) / 2.0).sqrt();
+            off_curve.set_length(cos_theta_over_2.invert());
+            if !last_q.almost_equal(off_curve) {
+                dst[conic_count] = Conic::new(last_q, off_curve, final_pt, cos_theta_over_2);
+                conic_count += 1;
+            }
+        }
+
+        let mut transform =
+            usvg::Transform::from_row(u_start.x, u_start.y, -u_start.y, u_start.x, 0.0, 0.0);
+        if dir == PathDirection::CCW {
+            transform = transform.pre_scale(1.0, -1.0);
+        }
+        transform = transform.post_concat(user_transform);
+
+        for conic in dst.iter_mut().take(conic_count) {
+            let mut pts: [usvg::Point; 3] =
+                std::array::from_fn(|i| usvg::Point::from_xy(conic.points[i].x, conic.points[i].y));
+            transform.map_points(&mut pts);
+            for i in 0..3 {
+                conic.points[i] = Pt::from_xy(pts[i].x, pts[i].y);
+            }
+        }
+
+        if conic_count == 0 {
+            None
+        } else {
+            Some(&dst[0..conic_count])
+        }
+    }
+}
+
+fn subdivide_weight_value(w: f32) -> f32 {
+    (0.5 + w * 0.5).sqrt()
+}
+
+fn between(a: f32, b: f32, c: f32) -> bool {
+    (a - b) * (c - b) <= 0.0
+}
+
+fn subdivide<'a>(src: &Conic, mut points: &'a mut [Pt], mut level: u8) -> &'a mut [Pt] {
+    if level == 0 {
+        points[0] = src.points[1];
+        points[1] = src.points[2];
+        &mut points[2..]
+    } else {
+        let mut dst = src.chop();
+
+        let start_y = src.points[0].y;
+        let end_y = src.points[2].y;
+        if between(start_y, src.points[1].y, end_y) {
+            let mid_y = dst.0.points[2].y;
+            if !between(start_y, mid_y, end_y) {
+                let closer_y = if (mid_y - start_y).abs() < (mid_y - end_y).abs() {
+                    start_y
+                } else {
+                    end_y
+                };
+                dst.0.points[2].y = closer_y;
+                dst.1.points[0].y = closer_y;
+            }
+            if !between(start_y, dst.0.points[1].y, dst.0.points[2].y) {
+                dst.0.points[1].y = start_y;
+            }
+            if !between(dst.1.points[0].y, dst.1.points[1].y, end_y) {
+                dst.1.points[1].y = end_y;
+            }
+        }
+
+        level -= 1;
+        points = subdivide(&dst.0, points, level);
+        subdivide(&dst.1, points, level)
+    }
+}
+
+struct AutoConicToQuads {
+    points: [Pt; 64],
+    len: u8,
+}
+
+impl AutoConicToQuads {
+    fn compute(pt0: Pt, pt1: Pt, pt2: Pt, weight: f32) -> Option<Self> {
+        let conic = Conic::new(pt0, pt1, pt2, weight);
+        let pow2 = conic.compute_quad_pow2(0.25)?;
+        let mut points = [Pt::zero(); 64];
+        let len = conic.chop_into_quads_pow2(pow2, &mut points);
+        Some(AutoConicToQuads { points, len })
+    }
+}
+
+struct SwappableBuilders<'a> {
+    inner: &'a mut Builder,
+    outer: &'a mut Builder,
+}
+
+impl SwappableBuilders<'_> {
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.inner, &mut self.outer);
+    }
+}
+
+type CapProc = fn(Pt, Pt, Pt, Option<&Builder>, &mut Builder);
+
+type JoinProc = fn(Pt, Pt, Pt, f32, f32, bool, bool, SwappableBuilders);
+
+#[derive(Copy, Clone, PartialEq, PartialOrd, Debug)]
+enum ReductionType {
+    Point,
+    Line,
+    Quad,
+    Degenerate,
+    Degenerate2,
+    Degenerate3,
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+#[repr(i32)]
+enum StrokeType {
+    Outer = 1,
+    Inner = -1,
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum ResultType {
+    Split,
+    Degenerate,
+    Quad,
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum IntersectRayType {
+    CtrlPt,
+    ResultType,
+}
+
+const QUAD_RECURSIVE_LIMIT: usize = 3;
+const RECURSIVE_LIMITS: [i32; 4] = [5 * 3, 26 * 3, 11 * 3, 11 * 3];
+
+struct Stroker {
+    radius: f32,
+    inv_miter_limit: f32,
+    res_scale: f32,
+    inv_res_scale: f32,
+    inv_res_scale_squared: f32,
+
+    first_normal: Pt,
+    prev_normal: Pt,
+    first_unit_normal: Pt,
+    prev_unit_normal: Pt,
+
+    first_pt: Pt,
+    prev_pt: Pt,
+
+    first_outer_pt: Pt,
+    first_outer_pt_index_in_contour: usize,
+    segment_count: i32,
+    prev_is_line: bool,
+
+    capper: CapProc,
+    joiner: JoinProc,
+
+    inner: Builder,
+    outer: Builder,
+    cusper: Builder,
+
+    stroke_type: StrokeType,
+
+    recursion_depth: i32,
+    found_tangents: bool,
+    join_completed: bool,
+}
+
+impl Default for Stroker {
+    fn default() -> Self {
+        Stroker {
+            radius: 0.0,
+            inv_miter_limit: 0.0,
+            res_scale: 1.0,
+            inv_res_scale: 1.0,
+            inv_res_scale_squared: 1.0,
+            first_normal: Pt::zero(),
+            prev_normal: Pt::zero(),
+            first_unit_normal: Pt::zero(),
+            prev_unit_normal: Pt::zero(),
+            first_pt: Pt::zero(),
+            prev_pt: Pt::zero(),
+            first_outer_pt: Pt::zero(),
+            first_outer_pt_index_in_contour: 0,
+            segment_count: -1,
+            prev_is_line: false,
+            capper: butt_capper,
+            joiner: miter_joiner,
+            inner: Builder::default(),
+            outer: Builder::default(),
+            cusper: Builder::default(),
+            stroke_type: StrokeType::Outer,
+            recursion_depth: 0,
+            found_tangents: false,
+            join_completed: false,
+        }
+    }
+}
+
+impl Stroker {
+    fn new() -> Self {
+        Stroker::default()
+    }
+
+    fn stroke_inner(
+        &mut self,
+        segs: &[Seg],
+        width: f32,
+        miter_limit: f32,
+        line_cap: usvg::LineCap,
+        mut line_join: usvg::LineJoin,
+        res_scale: f32,
+    ) -> Option<Vec<Seg>> {
+        let mut inv_miter_limit = 0.0;
+
+        if line_join == usvg::LineJoin::Miter {
+            if miter_limit <= 1.0 {
+                line_join = usvg::LineJoin::Bevel;
+            } else {
+                inv_miter_limit = miter_limit.invert();
+            }
+        }
+
+        if line_join == usvg::LineJoin::MiterClip {
+            inv_miter_limit = miter_limit.invert();
+        }
+
+        self.res_scale = res_scale;
+        self.inv_res_scale = (res_scale * 4.0).invert();
+        self.inv_res_scale_squared = self.inv_res_scale.sqr();
+
+        self.radius = width.half();
+        self.inv_miter_limit = inv_miter_limit;
+
+        self.first_normal = Pt::zero();
+        self.prev_normal = Pt::zero();
+        self.first_unit_normal = Pt::zero();
+        self.prev_unit_normal = Pt::zero();
+
+        self.first_pt = Pt::zero();
+        self.prev_pt = Pt::zero();
+
+        self.first_outer_pt = Pt::zero();
+        self.first_outer_pt_index_in_contour = 0;
+        self.segment_count = -1;
+        self.prev_is_line = false;
+
+        self.capper = cap_factory(line_cap);
+        self.joiner = join_factory(line_join);
+
+        self.inner.clear();
+        self.outer.clear();
+        self.cusper.clear();
+
+        self.stroke_type = StrokeType::Outer;
+
+        self.recursion_depth = 0;
+        self.found_tangents = false;
+        self.join_completed = false;
+
+        let mut last_segment_is_line = false;
+        let mut iter = SegIter::new(segs);
+        iter.is_auto_close = true;
+        while let Some(segment) = iter.next() {
+            match segment {
+                Seg::MoveTo(p) => {
+                    self.move_to(p);
+                }
+                Seg::LineTo(p) => {
+                    self.line_to(p, Some(&iter));
+                    last_segment_is_line = true;
+                }
+                Seg::QuadTo(p1, p2) => {
+                    self.quad_to(p1, p2);
+                    last_segment_is_line = false;
+                }
+                Seg::CubicTo(p1, p2, p3) => {
+                    self.cubic_to(p1, p2, p3);
+                    last_segment_is_line = false;
+                }
+                Seg::Close => {
+                    if line_cap != usvg::LineCap::Butt {
+                        if self.has_only_move_to() {
+                            self.line_to(self.move_to_pt(), None);
+                            last_segment_is_line = true;
+                            continue;
+                        }
+                        if self.is_current_contour_empty() {
+                            last_segment_is_line = true;
+                            continue;
+                        }
+                    }
+                    self.close(last_segment_is_line);
+                }
+            }
+        }
+
+        self.finish(last_segment_is_line)
+    }
+
+    fn builders(&mut self) -> SwappableBuilders<'_> {
+        SwappableBuilders {
+            inner: &mut self.inner,
+            outer: &mut self.outer,
+        }
+    }
+
+    fn move_to_pt(&self) -> Pt {
+        self.first_pt
+    }
+
+    fn move_to(&mut self, p: Pt) {
+        if self.segment_count > 0 {
+            self.finish_contour(false, false);
+        }
+        self.segment_count = 0;
+        self.first_pt = p;
+        self.prev_pt = p;
+        self.join_completed = false;
+    }
+
+    fn line_to(&mut self, p: Pt, iter: Option<&SegIter>) {
+        let teeny_line = self
+            .prev_pt
+            .equals_within_tolerance(p, SCALAR_NEARLY_ZERO * self.inv_res_scale);
+        if fn_ptr_eq(self.capper, butt_capper) && teeny_line {
+            return;
+        }
+        if teeny_line && (self.join_completed || iter.map(|i| i.has_valid_tangent()) == Some(true))
+        {
+            return;
+        }
+
+        let mut normal = Pt::zero();
+        let mut unit_normal = Pt::zero();
+        if !self.pre_join_to(p, true, &mut normal, &mut unit_normal) {
+            return;
+        }
+
+        self.outer.line_to(p.x + normal.x, p.y + normal.y);
+        self.inner.line_to(p.x - normal.x, p.y - normal.y);
+
+        self.post_join_to(p, normal, unit_normal);
+    }
+
+    fn quad_to(&mut self, p1: Pt, p2: Pt) {
+        let quad = [self.prev_pt, p1, p2];
+        let (reduction, reduction_type) = check_quad_linear(&quad);
+        if reduction_type == ReductionType::Point {
+            self.line_to(p2, None);
+            return;
+        }
+        if reduction_type == ReductionType::Line {
+            self.line_to(p2, None);
+            return;
+        }
+        if reduction_type == ReductionType::Degenerate {
+            self.line_to(reduction, None);
+            let save_joiner = self.joiner;
+            self.joiner = round_joiner;
+            self.line_to(p2, None);
+            self.joiner = save_joiner;
+            return;
+        }
+
+        debug_assert_eq!(reduction_type, ReductionType::Quad);
+
+        let mut normal_ab = Pt::zero();
+        let mut unit_ab = Pt::zero();
+        let mut normal_bc = Pt::zero();
+        let mut unit_bc = Pt::zero();
+        if !self.pre_join_to(p1, false, &mut normal_ab, &mut unit_ab) {
+            self.line_to(p2, None);
+            return;
+        }
+
+        let mut quad_points = QuadConstruct::default();
+        self.init_quad(StrokeType::Outer, NF::ZERO, NF::ONE, &mut quad_points);
+        self.quad_stroke(&quad, &mut quad_points);
+        self.init_quad(StrokeType::Inner, NF::ZERO, NF::ONE, &mut quad_points);
+        self.quad_stroke(&quad, &mut quad_points);
+
+        let ok = set_normal_unit_normal(
+            quad[1],
+            quad[2],
+            self.res_scale,
+            self.radius,
+            &mut normal_bc,
+            &mut unit_bc,
+        );
+        if !ok {
+            normal_bc = normal_ab;
+            unit_bc = unit_ab;
+        }
+
+        self.post_join_to(p2, normal_bc, unit_bc);
+    }
+
+    fn cubic_to(&mut self, pt1: Pt, pt2: Pt, pt3: Pt) {
+        let cubic = [self.prev_pt, pt1, pt2, pt3];
+        let mut reduction = [Pt::zero(); 3];
+        let mut tangent_pt = Pt::zero();
+        let reduction_type = check_cubic_linear(&cubic, &mut reduction, Some(&mut tangent_pt));
+        if reduction_type == ReductionType::Point {
+            self.line_to(pt3, None);
+            return;
+        }
+        if reduction_type == ReductionType::Line {
+            self.line_to(pt3, None);
+            return;
+        }
+        if ReductionType::Degenerate <= reduction_type
+            && ReductionType::Degenerate3 >= reduction_type
+        {
+            self.line_to(reduction[0], None);
+            let save_joiner = self.joiner;
+            self.joiner = round_joiner;
+            if ReductionType::Degenerate2 <= reduction_type {
+                self.line_to(reduction[1], None);
+            }
+            if ReductionType::Degenerate3 == reduction_type {
+                self.line_to(reduction[2], None);
+            }
+            self.line_to(pt3, None);
+            self.joiner = save_joiner;
+            return;
+        }
+
+        debug_assert_eq!(reduction_type, ReductionType::Quad);
+        let mut normal_ab = Pt::zero();
+        let mut unit_ab = Pt::zero();
+        let mut normal_cd = Pt::zero();
+        let mut unit_cd = Pt::zero();
+        if !self.pre_join_to(tangent_pt, false, &mut normal_ab, &mut unit_ab) {
+            self.line_to(pt3, None);
+            return;
+        }
+
+        let mut t_values = new_t_values();
+        let t_values = find_cubic_inflections(&cubic, &mut t_values).to_vec();
+        let mut last_t = NF::ZERO;
+        for index in 0..=t_values.len() {
+            let next_t = t_values
+                .get(index)
+                .copied()
+                .map(|n| n.to_normalized())
+                .unwrap_or(NF::ONE);
+
+            let mut quad_points = QuadConstruct::default();
+            self.init_quad(StrokeType::Outer, last_t, next_t, &mut quad_points);
+            self.cubic_stroke(&cubic, &mut quad_points);
+            self.init_quad(StrokeType::Inner, last_t, next_t, &mut quad_points);
+            self.cubic_stroke(&cubic, &mut quad_points);
+            last_t = next_t;
+        }
+
+        if let Some(cusp) = find_cubic_cusp(&cubic) {
+            let cusp_loc = eval_cubic_pos_at(&cubic, cusp.to_normalized());
+            self.cusper.push_circle(cusp_loc.x, cusp_loc.y, self.radius);
+        }
+
+        self.set_cubic_end_normal(&cubic, normal_ab, unit_ab, &mut normal_cd, &mut unit_cd);
+
+        self.post_join_to(pt3, normal_cd, unit_cd);
+    }
+
+    fn cubic_stroke(&mut self, cubic: &[Pt; 4], quad_points: &mut QuadConstruct) -> bool {
+        if !self.found_tangents {
+            let result_type = self.tangents_meet(cubic, quad_points);
+            if result_type != ResultType::Quad {
+                let ok = points_within_dist(
+                    quad_points.quad[0],
+                    quad_points.quad[2],
+                    self.inv_res_scale,
+                );
+                if (result_type == ResultType::Degenerate || ok)
+                    && self.cubic_mid_on_line(cubic, quad_points)
+                {
+                    self.add_degenerate_line(quad_points);
+                    return true;
+                }
+            } else {
+                self.found_tangents = true;
+            }
+        }
+
+        if self.found_tangents {
+            let result_type = self.compare_quad_cubic(cubic, quad_points);
+            if result_type == ResultType::Quad {
+                let stroke = quad_points.quad;
+                if self.stroke_type == StrokeType::Outer {
+                    self.outer
+                        .quad_to(stroke[1].x, stroke[1].y, stroke[2].x, stroke[2].y);
+                } else {
+                    self.inner
+                        .quad_to(stroke[1].x, stroke[1].y, stroke[2].x, stroke[2].y);
+                }
+                return true;
+            }
+
+            if result_type == ResultType::Degenerate {
+                if !quad_points.opposite_tangents {
+                    self.add_degenerate_line(quad_points);
+                    return true;
+                }
+            }
+        }
+
+        if !quad_points.quad[2].x.is_finite() || !quad_points.quad[2].x.is_finite() {
+            return false;
+        }
+
+        self.recursion_depth += 1;
+        if self.recursion_depth > RECURSIVE_LIMITS[self.found_tangents as usize] {
+            return false;
+        }
+
+        let mut half = QuadConstruct::default();
+        if !half.init_with_start(quad_points) {
+            self.add_degenerate_line(quad_points);
+            self.recursion_depth -= 1;
+            return true;
+        }
+
+        if !self.cubic_stroke(cubic, &mut half) {
+            return false;
+        }
+
+        if !half.init_with_end(quad_points) {
+            self.add_degenerate_line(quad_points);
+            self.recursion_depth -= 1;
+            return true;
+        }
+
+        if !self.cubic_stroke(cubic, &mut half) {
+            return false;
+        }
+
+        self.recursion_depth -= 1;
+        true
+    }
+
+    fn cubic_mid_on_line(&self, cubic: &[Pt; 4], quad_points: &mut QuadConstruct) -> bool {
+        let mut stroke_mid = Pt::zero();
+        self.cubic_quad_mid(cubic, quad_points, &mut stroke_mid);
+        let dist = pt_to_line(stroke_mid, quad_points.quad[0], quad_points.quad[2]);
+        dist < self.inv_res_scale_squared
+    }
+
+    fn cubic_quad_mid(&self, cubic: &[Pt; 4], quad_points: &mut QuadConstruct, mid: &mut Pt) {
+        let mut cubic_mid_pt = Pt::zero();
+        self.cubic_perp_ray(cubic, quad_points.mid_t, &mut cubic_mid_pt, mid, None);
+    }
+
+    fn cubic_perp_ray(
+        &self,
+        cubic: &[Pt; 4],
+        t: NF,
+        t_pt: &mut Pt,
+        on_pt: &mut Pt,
+        tangent: Option<&mut Pt>,
+    ) {
+        *t_pt = eval_cubic_pos_at(cubic, t);
+        let mut dxy = eval_cubic_tangent_at(cubic, t);
+
+        let mut chopped = [Pt::zero(); 7];
+        if dxy.x == 0.0 && dxy.y == 0.0 {
+            let mut c_points: &[Pt] = cubic;
+            if t.get().is_nearly_zero() {
+                dxy = cubic[2] - cubic[0];
+            } else if (1.0 - t.get()).is_nearly_zero() {
+                dxy = cubic[3] - cubic[1];
+            } else {
+                let t = NFE::new(t.get()).unwrap();
+                chop_cubic_at2(cubic, t, &mut chopped);
+                dxy = chopped[3] - chopped[2];
+                if dxy.x == 0.0 && dxy.y == 0.0 {
+                    dxy = chopped[3] - chopped[1];
+                    c_points = &chopped;
+                }
+            }
+
+            if dxy.x == 0.0 && dxy.y == 0.0 {
+                dxy = c_points[3] - c_points[0];
+            }
+        }
+
+        self.set_ray_points(*t_pt, &mut dxy, on_pt, tangent);
+    }
+
+    fn set_cubic_end_normal(
+        &mut self,
+        cubic: &[Pt; 4],
+        normal_ab: Pt,
+        unit_normal_ab: Pt,
+        normal_cd: &mut Pt,
+        unit_normal_cd: &mut Pt,
+    ) {
+        let mut ab = cubic[1] - cubic[0];
+        let mut cd = cubic[3] - cubic[2];
+
+        let mut degenerate_ab = degenerate_vector(ab);
+        let mut degenerate_cb = degenerate_vector(cd);
+
+        if degenerate_ab && degenerate_cb {
+            *normal_cd = normal_ab;
+            *unit_normal_cd = unit_normal_ab;
+            return;
+        }
+
+        if degenerate_ab {
+            ab = cubic[2] - cubic[0];
+            degenerate_ab = degenerate_vector(ab);
+        }
+
+        if degenerate_cb {
+            cd = cubic[3] - cubic[1];
+            degenerate_cb = degenerate_vector(cd);
+        }
+
+        if degenerate_ab || degenerate_cb {
+            *normal_cd = normal_ab;
+            *unit_normal_cd = unit_normal_ab;
+            return;
+        }
+
+        let res = set_normal_unit_normal2(cd, self.radius, normal_cd, unit_normal_cd);
+        debug_assert!(res);
+    }
+
+    fn compare_quad_cubic(&self, cubic: &[Pt; 4], quad_points: &mut QuadConstruct) -> ResultType {
+        self.cubic_quad_ends(cubic, quad_points);
+        let result_type = self.intersect_ray(IntersectRayType::CtrlPt, quad_points);
+        if result_type != ResultType::Quad {
+            return result_type;
+        }
+
+        let mut ray0 = Pt::zero();
+        let mut ray1 = Pt::zero();
+        self.cubic_perp_ray(cubic, quad_points.mid_t, &mut ray1, &mut ray0, None);
+        let stroke = quad_points.quad;
+        self.stroke_close_enough(&stroke, &[ray0, ray1], quad_points)
+    }
+
+    fn cubic_quad_ends(&self, cubic: &[Pt; 4], quad_points: &mut QuadConstruct) {
+        if !quad_points.start_set {
+            let mut cubic_start_pt = Pt::zero();
+            self.cubic_perp_ray(
+                cubic,
+                quad_points.start_t,
+                &mut cubic_start_pt,
+                &mut quad_points.quad[0],
+                Some(&mut quad_points.tangent_start),
+            );
+            quad_points.start_set = true;
+        }
+
+        if !quad_points.end_set {
+            let mut cubic_end_pt = Pt::zero();
+            self.cubic_perp_ray(
+                cubic,
+                quad_points.end_t,
+                &mut cubic_end_pt,
+                &mut quad_points.quad[2],
+                Some(&mut quad_points.tangent_end),
+            );
+            quad_points.end_set = true;
+        }
+    }
+
+    fn close(&mut self, is_line: bool) {
+        self.finish_contour(true, is_line);
+    }
+
+    fn finish_contour(&mut self, close: bool, curr_is_line: bool) {
+        if self.segment_count > 0 {
+            if close {
+                (self.joiner)(
+                    self.prev_unit_normal,
+                    self.prev_pt,
+                    self.first_unit_normal,
+                    self.radius,
+                    self.inv_miter_limit,
+                    self.prev_is_line,
+                    curr_is_line,
+                    self.builders(),
+                );
+                self.outer.close();
+
+                let pt = self.inner.last_point().unwrap_or_default();
+                self.outer.move_to(pt.x, pt.y);
+                self.outer.reverse_path_to(&self.inner);
+                self.outer.close();
+            } else {
+                let pt = self.inner.last_point().unwrap_or_default();
+                let other_path = if curr_is_line {
+                    Some(&self.inner)
+                } else {
+                    None
+                };
+                (self.capper)(
+                    self.prev_pt,
+                    self.prev_normal,
+                    pt,
+                    other_path,
+                    &mut self.outer,
+                );
+                self.outer.reverse_path_to(&self.inner);
+
+                let other_path = if self.prev_is_line {
+                    Some(&self.inner)
+                } else {
+                    None
+                };
+                (self.capper)(
+                    self.first_pt,
+                    -self.first_normal,
+                    self.first_outer_pt,
+                    other_path,
+                    &mut self.outer,
+                );
+                self.outer.close();
+            }
+
+            if !self.cusper.is_empty() {
+                self.outer.push_path_builder(&self.cusper);
+                self.cusper.clear();
+            }
+        }
+
+        self.inner.clear();
+        self.segment_count = -1;
+        self.first_outer_pt_index_in_contour = self.outer.points.len();
+    }
+
+    fn pre_join_to(
+        &mut self,
+        p: Pt,
+        curr_is_line: bool,
+        normal: &mut Pt,
+        unit_normal: &mut Pt,
+    ) -> bool {
+        debug_assert!(self.segment_count >= 0);
+
+        let prev_x = self.prev_pt.x;
+        let prev_y = self.prev_pt.y;
+
+        let normal_set = set_normal_unit_normal(
+            self.prev_pt,
+            p,
+            self.res_scale,
+            self.radius,
+            normal,
+            unit_normal,
+        );
+        if !normal_set {
+            if fn_ptr_eq(self.capper, butt_capper) {
+                return false;
+            }
+            *normal = Pt::from_xy(self.radius, 0.0);
+            *unit_normal = Pt::from_xy(1.0, 0.0);
+        }
+
+        if self.segment_count == 0 {
+            self.first_normal = *normal;
+            self.first_unit_normal = *unit_normal;
+            self.first_outer_pt = Pt::from_xy(prev_x + normal.x, prev_y + normal.y);
+
+            self.outer
+                .move_to(self.first_outer_pt.x, self.first_outer_pt.y);
+            self.inner.move_to(prev_x - normal.x, prev_y - normal.y);
+        } else {
+            (self.joiner)(
+                self.prev_unit_normal,
+                self.prev_pt,
+                *unit_normal,
+                self.radius,
+                self.inv_miter_limit,
+                self.prev_is_line,
+                curr_is_line,
+                self.builders(),
+            );
+        }
+        self.prev_is_line = curr_is_line;
+        true
+    }
+
+    fn post_join_to(&mut self, p: Pt, normal: Pt, unit_normal: Pt) {
+        self.join_completed = true;
+        self.prev_pt = p;
+        self.prev_unit_normal = unit_normal;
+        self.prev_normal = normal;
+        self.segment_count += 1;
+    }
+
+    fn init_quad(
+        &mut self,
+        stroke_type: StrokeType,
+        start: NF,
+        end: NF,
+        quad_points: &mut QuadConstruct,
+    ) {
+        self.stroke_type = stroke_type;
+        self.found_tangents = false;
+        quad_points.init(start, end);
+    }
+
+    fn quad_stroke(&mut self, quad: &[Pt; 3], quad_points: &mut QuadConstruct) -> bool {
+        let result_type = self.compare_quad_quad(quad, quad_points);
+        if result_type == ResultType::Quad {
+            if self.stroke_type == StrokeType::Outer {
+                self.outer.quad_to(
+                    quad_points.quad[1].x,
+                    quad_points.quad[1].y,
+                    quad_points.quad[2].x,
+                    quad_points.quad[2].y,
+                );
+            } else {
+                self.inner.quad_to(
+                    quad_points.quad[1].x,
+                    quad_points.quad[1].y,
+                    quad_points.quad[2].x,
+                    quad_points.quad[2].y,
+                );
+            }
+            return true;
+        }
+
+        if result_type == ResultType::Degenerate {
+            self.add_degenerate_line(quad_points);
+            return true;
+        }
+
+        self.recursion_depth += 1;
+        if self.recursion_depth > RECURSIVE_LIMITS[QUAD_RECURSIVE_LIMIT] {
+            return false;
+        }
+
+        let mut half = QuadConstruct::default();
+        half.init_with_start(quad_points);
+        if !self.quad_stroke(quad, &mut half) {
+            return false;
+        }
+
+        half.init_with_end(quad_points);
+        if !self.quad_stroke(quad, &mut half) {
+            return false;
+        }
+
+        self.recursion_depth -= 1;
+        true
+    }
+
+    fn compare_quad_quad(&mut self, quad: &[Pt; 3], quad_points: &mut QuadConstruct) -> ResultType {
+        if !quad_points.start_set {
+            let mut quad_start_pt = Pt::zero();
+            self.quad_perp_ray(
+                quad,
+                quad_points.start_t,
+                &mut quad_start_pt,
+                &mut quad_points.quad[0],
+                Some(&mut quad_points.tangent_start),
+            );
+            quad_points.start_set = true;
+        }
+
+        if !quad_points.end_set {
+            let mut quad_end_pt = Pt::zero();
+            self.quad_perp_ray(
+                quad,
+                quad_points.end_t,
+                &mut quad_end_pt,
+                &mut quad_points.quad[2],
+                Some(&mut quad_points.tangent_end),
+            );
+            quad_points.end_set = true;
+        }
+
+        let result_type = self.intersect_ray(IntersectRayType::CtrlPt, quad_points);
+        if result_type != ResultType::Quad {
+            return result_type;
+        }
+
+        let mut ray0 = Pt::zero();
+        let mut ray1 = Pt::zero();
+        self.quad_perp_ray(quad, quad_points.mid_t, &mut ray1, &mut ray0, None);
+        let stroke = quad_points.quad;
+        self.stroke_close_enough(&stroke, &[ray0, ray1], quad_points)
+    }
+
+    fn set_ray_points(&self, tp: Pt, dxy: &mut Pt, on_p: &mut Pt, mut tangent: Option<&mut Pt>) {
+        if !dxy.set_length(self.radius) {
+            *dxy = Pt::from_xy(self.radius, 0.0);
+        }
+
+        let axis_flip = self.stroke_type as i32 as f32;
+        on_p.x = tp.x + axis_flip * dxy.y;
+        on_p.y = tp.y - axis_flip * dxy.x;
+
+        if let Some(tangent) = tangent.as_deref_mut() {
+            tangent.x = on_p.x + dxy.x;
+            tangent.y = on_p.y + dxy.y;
+        }
+    }
+
+    fn quad_perp_ray(
+        &self,
+        quad: &[Pt; 3],
+        t: NF,
+        tp: &mut Pt,
+        on_p: &mut Pt,
+        tangent: Option<&mut Pt>,
+    ) {
+        *tp = eval_quad_at(quad, t);
+        let mut dxy = eval_quad_tangent_at(quad, t);
+
+        if dxy.is_zero() {
+            dxy = quad[2] - quad[0];
+        }
+
+        self.set_ray_points(*tp, &mut dxy, on_p, tangent);
+    }
+
+    fn add_degenerate_line(&mut self, quad_points: &QuadConstruct) {
+        if self.stroke_type == StrokeType::Outer {
+            self.outer
+                .line_to(quad_points.quad[2].x, quad_points.quad[2].y);
+        } else {
+            self.inner
+                .line_to(quad_points.quad[2].x, quad_points.quad[2].y);
+        }
+    }
+
+    fn stroke_close_enough(
+        &self,
+        stroke: &[Pt; 3],
+        ray: &[Pt; 2],
+        quad_points: &mut QuadConstruct,
+    ) -> ResultType {
+        let half = NF::new_clamped(0.5);
+        let stroke_mid = eval_quad_at(stroke, half);
+        if points_within_dist(ray[0], stroke_mid, self.inv_res_scale) {
+            if sharp_angle(&quad_points.quad) {
+                return ResultType::Split;
+            }
+            return ResultType::Quad;
+        }
+
+        if !pt_in_quad_bounds(stroke, ray[0], self.inv_res_scale) {
+            return ResultType::Split;
+        }
+
+        let mut roots = new_t_values();
+        let roots = intersect_quad_ray(ray, stroke, &mut roots).to_vec();
+        if roots.len() != 1 {
+            return ResultType::Split;
+        }
+
+        let quad_pt = eval_quad_at(stroke, roots[0].to_normalized());
+        let error = self.inv_res_scale * (1.0 - (roots[0].get() - 0.5).abs() * 2.0);
+        if points_within_dist(ray[0], quad_pt, error) {
+            if sharp_angle(&quad_points.quad) {
+                return ResultType::Split;
+            }
+            return ResultType::Quad;
+        }
+
+        ResultType::Split
+    }
+
+    fn intersect_ray(
+        &self,
+        intersect_ray_type: IntersectRayType,
+        quad_points: &mut QuadConstruct,
+    ) -> ResultType {
+        let start = quad_points.quad[0];
+        let end = quad_points.quad[2];
+        let a_len = quad_points.tangent_start - start;
+        let b_len = quad_points.tangent_end - end;
+
+        let denom = a_len.cross(b_len);
+        if denom == 0.0 || !denom.is_finite() {
+            quad_points.opposite_tangents = a_len.dot(b_len) < 0.0;
+            return ResultType::Degenerate;
+        }
+
+        quad_points.opposite_tangents = false;
+        let ab0 = start - end;
+        let mut numer_a = b_len.cross(ab0);
+        let numer_b = a_len.cross(ab0);
+        if (numer_a >= 0.0) == (numer_b >= 0.0) {
+            let dist1 = pt_to_line(start, end, quad_points.tangent_end);
+            let dist2 = pt_to_line(end, start, quad_points.tangent_start);
+            if dist1.max(dist2) <= self.inv_res_scale_squared {
+                return ResultType::Degenerate;
+            }
+            return ResultType::Split;
+        }
+
+        numer_a /= denom;
+        let valid_divide = numer_a > numer_a - 1.0;
+        if valid_divide {
+            if intersect_ray_type == IntersectRayType::CtrlPt {
+                quad_points.quad[1].x =
+                    start.x * (1.0 - numer_a) + quad_points.tangent_start.x * numer_a;
+                quad_points.quad[1].y =
+                    start.y * (1.0 - numer_a) + quad_points.tangent_start.y * numer_a;
+            }
+            return ResultType::Quad;
+        }
+
+        quad_points.opposite_tangents = a_len.dot(b_len) < 0.0;
+        ResultType::Degenerate
+    }
+
+    fn tangents_meet(&self, cubic: &[Pt; 4], quad_points: &mut QuadConstruct) -> ResultType {
+        self.cubic_quad_ends(cubic, quad_points);
+        self.intersect_ray(IntersectRayType::ResultType, quad_points)
+    }
+
+    fn finish(&mut self, is_line: bool) -> Option<Vec<Seg>> {
+        self.finish_contour(false, is_line);
+        let mut buf = Builder::new();
+        std::mem::swap(&mut self.outer, &mut buf);
+        if buf.is_empty() {
+            None
+        } else {
+            Some(buf.finish_segments())
+        }
+    }
+
+    fn has_only_move_to(&self) -> bool {
+        self.segment_count == 0
+    }
+
+    fn is_current_contour_empty(&self) -> bool {
+        self.inner.is_zero_length_since_point(0)
+            && self
+                .outer
+                .is_zero_length_since_point(self.first_outer_pt_index_in_contour)
+    }
+}
+
+fn cap_factory(cap: usvg::LineCap) -> CapProc {
+    match cap {
+        usvg::LineCap::Butt => butt_capper,
+        usvg::LineCap::Round => round_capper,
+        usvg::LineCap::Square => square_capper,
+    }
+}
+
+fn butt_capper(_: Pt, _: Pt, stop: Pt, _: Option<&Builder>, path: &mut Builder) {
+    path.line_to(stop.x, stop.y);
+}
+
+fn round_capper(pivot: Pt, normal: Pt, stop: Pt, _: Option<&Builder>, path: &mut Builder) {
+    let mut parallel = normal;
+    parallel.rotate_cw();
+
+    let projected_center = pivot + parallel;
+
+    path.conic_points_to(
+        projected_center + normal,
+        projected_center,
+        SCALAR_ROOT_2_OVER_2,
+    );
+    path.conic_points_to(projected_center - normal, stop, SCALAR_ROOT_2_OVER_2);
+}
+
+fn square_capper(
+    pivot: Pt,
+    normal: Pt,
+    stop: Pt,
+    other_path: Option<&Builder>,
+    path: &mut Builder,
+) {
+    let mut parallel = normal;
+    parallel.rotate_cw();
+
+    if other_path.is_some() {
+        path.set_last_point(Pt::from_xy(
+            pivot.x + normal.x + parallel.x,
+            pivot.y + normal.y + parallel.y,
+        ));
+        path.line_to(
+            pivot.x - normal.x + parallel.x,
+            pivot.y - normal.y + parallel.y,
+        );
+    } else {
+        path.line_to(
+            pivot.x + normal.x + parallel.x,
+            pivot.y + normal.y + parallel.y,
+        );
+        path.line_to(
+            pivot.x - normal.x + parallel.x,
+            pivot.y - normal.y + parallel.y,
+        );
+        path.line_to(stop.x, stop.y);
+    }
+}
+
+fn join_factory(join: usvg::LineJoin) -> JoinProc {
+    match join {
+        usvg::LineJoin::Miter => miter_joiner,
+        usvg::LineJoin::MiterClip => miter_clip_joiner,
+        usvg::LineJoin::Round => round_joiner,
+        usvg::LineJoin::Bevel => bevel_joiner,
+    }
+}
+
+fn is_clockwise(before: Pt, after: Pt) -> bool {
+    before.x * after.y > before.y * after.x
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum AngleType {
+    Nearly180,
+    Sharp,
+    Shallow,
+    NearlyLine,
+}
+
+fn dot_to_angle_type(dot: f32) -> AngleType {
+    if dot >= 0.0 {
+        if (1.0 - dot).is_nearly_zero() {
+            AngleType::NearlyLine
+        } else {
+            AngleType::Shallow
+        }
+    } else if (1.0 + dot).is_nearly_zero() {
+        AngleType::Nearly180
+    } else {
+        AngleType::Sharp
+    }
+}
+
+fn handle_inner_join(pivot: Pt, after: Pt, inner: &mut Builder) {
+    inner.line_to(pivot.x, pivot.y);
+    inner.line_to(pivot.x - after.x, pivot.y - after.y);
+}
+
+fn bevel_joiner(
+    before_unit_normal: Pt,
+    pivot: Pt,
+    after_unit_normal: Pt,
+    radius: f32,
+    _: f32,
+    _: bool,
+    _: bool,
+    mut builders: SwappableBuilders,
+) {
+    let mut after = after_unit_normal.scaled(radius);
+
+    if !is_clockwise(before_unit_normal, after_unit_normal) {
+        builders.swap();
+        after = -after;
+    }
+
+    builders.outer.line_to(pivot.x + after.x, pivot.y + after.y);
+    handle_inner_join(pivot, after, builders.inner);
+}
+
+fn round_joiner(
+    before_unit_normal: Pt,
+    pivot: Pt,
+    after_unit_normal: Pt,
+    radius: f32,
+    _: f32,
+    _: bool,
+    _: bool,
+    mut builders: SwappableBuilders,
+) {
+    let dot_prod = before_unit_normal.dot(after_unit_normal);
+    let angle_type = dot_to_angle_type(dot_prod);
+
+    if angle_type == AngleType::NearlyLine {
+        return;
+    }
+
+    let mut before = before_unit_normal;
+    let mut after = after_unit_normal;
+    let mut dir = PathDirection::CW;
+
+    if !is_clockwise(before, after) {
+        builders.swap();
+        before = -before;
+        after = -after;
+        dir = PathDirection::CCW;
+    }
+
+    let ts = usvg::Transform::from_row(radius, 0.0, 0.0, radius, pivot.x, pivot.y);
+
+    let mut conics = [Conic::default(); 5];
+    let conics = Conic::build_unit_arc(before, after, dir, ts, &mut conics).map(|c| c.to_vec());
+    if let Some(conics) = conics {
+        for conic in &conics {
+            builders
+                .outer
+                .conic_points_to(conic.points[1], conic.points[2], conic.weight);
+        }
+
+        after.scale(radius);
+        handle_inner_join(pivot, after, builders.inner);
+    }
+}
+
+fn miter_joiner(
+    before_unit_normal: Pt,
+    pivot: Pt,
+    after_unit_normal: Pt,
+    radius: f32,
+    inv_miter_limit: f32,
+    prev_is_line: bool,
+    curr_is_line: bool,
+    builders: SwappableBuilders,
+) {
+    miter_joiner_inner(
+        before_unit_normal,
+        pivot,
+        after_unit_normal,
+        radius,
+        inv_miter_limit,
+        false,
+        prev_is_line,
+        curr_is_line,
+        builders,
+    );
+}
+
+fn miter_clip_joiner(
+    before_unit_normal: Pt,
+    pivot: Pt,
+    after_unit_normal: Pt,
+    radius: f32,
+    inv_miter_limit: f32,
+    prev_is_line: bool,
+    curr_is_line: bool,
+    builders: SwappableBuilders,
+) {
+    miter_joiner_inner(
+        before_unit_normal,
+        pivot,
+        after_unit_normal,
+        radius,
+        inv_miter_limit,
+        true,
+        prev_is_line,
+        curr_is_line,
+        builders,
+    );
+}
+
+fn miter_joiner_inner(
+    before_unit_normal: Pt,
+    pivot: Pt,
+    after_unit_normal: Pt,
+    radius: f32,
+    inv_miter_limit: f32,
+    miter_clip: bool,
+    prev_is_line: bool,
+    mut curr_is_line: bool,
+    mut builders: SwappableBuilders,
+) {
+    fn do_blunt_or_clipped(
+        builders: SwappableBuilders,
+        pivot: Pt,
+        radius: f32,
+        prev_is_line: bool,
+        curr_is_line: bool,
+        mut before: Pt,
+        mut mid: Pt,
+        mut after: Pt,
+        inv_miter_limit: f32,
+        miter_clip: bool,
+    ) {
+        after.scale(radius);
+
+        if miter_clip {
+            mid.normalize();
+
+            let cos_beta = before.dot(mid);
+            let sin_beta = before.cross(mid);
+
+            let x = if sin_beta.abs() <= SCALAR_NEARLY_ZERO {
+                1.0 / inv_miter_limit
+            } else {
+                ((1.0 / inv_miter_limit) - cos_beta) / sin_beta
+            };
+
+            before.scale(radius);
+
+            let mut before_tangent = before;
+            before_tangent.rotate_cw();
+
+            let mut after_tangent = after;
+            after_tangent.rotate_ccw();
+
+            let c1 = pivot + before + before_tangent.scaled(x);
+            let c2 = pivot + after + after_tangent.scaled(x);
+
+            if prev_is_line {
+                builders.outer.set_last_point(c1);
+            } else {
+                builders.outer.line_to(c1.x, c1.y);
+            }
+
+            builders.outer.line_to(c2.x, c2.y);
+        }
+
+        if !curr_is_line {
+            builders.outer.line_to(pivot.x + after.x, pivot.y + after.y);
+        }
+
+        handle_inner_join(pivot, after, builders.inner);
+    }
+
+    fn do_miter(
+        builders: SwappableBuilders,
+        pivot: Pt,
+        radius: f32,
+        prev_is_line: bool,
+        curr_is_line: bool,
+        mid: Pt,
+        mut after: Pt,
+    ) {
+        after.scale(radius);
+
+        if prev_is_line {
+            builders
+                .outer
+                .set_last_point(Pt::from_xy(pivot.x + mid.x, pivot.y + mid.y));
+        } else {
+            builders.outer.line_to(pivot.x + mid.x, pivot.y + mid.y);
+        }
+
+        if !curr_is_line {
+            builders.outer.line_to(pivot.x + after.x, pivot.y + after.y);
+        }
+
+        handle_inner_join(pivot, after, builders.inner);
+    }
+
+    let dot_prod = before_unit_normal.dot(after_unit_normal);
+    let angle_type = dot_to_angle_type(dot_prod);
+    let mut before = before_unit_normal;
+    let mut after = after_unit_normal;
+    let mut mid;
+
+    if angle_type == AngleType::NearlyLine {
+        return;
+    }
+
+    if angle_type == AngleType::Nearly180 {
+        curr_is_line = false;
+        mid = (after - before).scaled(radius / 2.0);
+        do_blunt_or_clipped(
+            builders,
+            pivot,
+            radius,
+            prev_is_line,
+            curr_is_line,
+            before,
+            mid,
+            after,
+            inv_miter_limit,
+            miter_clip,
+        );
+        return;
+    }
+
+    let ccw = !is_clockwise(before, after);
+    if ccw {
+        builders.swap();
+        before = -before;
+        after = -after;
+    }
+
+    if dot_prod == 0.0 && inv_miter_limit <= SCALAR_ROOT_2_OVER_2 {
+        mid = (before + after).scaled(radius);
+        do_miter(
+            builders,
+            pivot,
+            radius,
+            prev_is_line,
+            curr_is_line,
+            mid,
+            after,
+        );
+        return;
+    }
+
+    if angle_type == AngleType::Sharp {
+        mid = Pt::from_xy(after.y - before.y, before.x - after.x);
+        if ccw {
+            mid = -mid;
+        }
+    } else {
+        mid = Pt::from_xy(before.x + after.x, before.y + after.y);
+    }
+
+    let sin_half_angle = (1.0 + dot_prod).half().sqrt();
+    if sin_half_angle < inv_miter_limit {
+        curr_is_line = false;
+        do_blunt_or_clipped(
+            builders,
+            pivot,
+            radius,
+            prev_is_line,
+            curr_is_line,
+            before,
+            mid,
+            after,
+            inv_miter_limit,
+            miter_clip,
+        );
+        return;
+    }
+
+    mid.set_length(radius / sin_half_angle);
+    do_miter(
+        builders,
+        pivot,
+        radius,
+        prev_is_line,
+        curr_is_line,
+        mid,
+        after,
+    );
+}
+
+fn set_normal_unit_normal(
+    before: Pt,
+    after: Pt,
+    scale: f32,
+    radius: f32,
+    normal: &mut Pt,
+    unit_normal: &mut Pt,
+) -> bool {
+    if !unit_normal.set_normalize((after.x - before.x) * scale, (after.y - before.y) * scale) {
+        return false;
+    }
+
+    unit_normal.rotate_ccw();
+    *normal = unit_normal.scaled(radius);
+    true
+}
+
+fn set_normal_unit_normal2(vec: Pt, radius: f32, normal: &mut Pt, unit_normal: &mut Pt) -> bool {
+    if !unit_normal.set_normalize(vec.x, vec.y) {
+        return false;
+    }
+
+    unit_normal.rotate_ccw();
+    *normal = unit_normal.scaled(radius);
+    true
+}
+
+fn fn_ptr_eq(f1: CapProc, f2: CapProc) -> bool {
+    std::ptr::eq(f1 as *const (), f2 as *const ())
+}
+
+#[derive(Debug)]
+struct QuadConstruct {
+    quad: [Pt; 3],
+    tangent_start: Pt,
+    tangent_end: Pt,
+    start_t: NF,
+    mid_t: NF,
+    end_t: NF,
+    start_set: bool,
+    end_set: bool,
+    opposite_tangents: bool,
+}
+
+impl Default for QuadConstruct {
+    fn default() -> Self {
+        QuadConstruct {
+            quad: Default::default(),
+            tangent_start: Pt::default(),
+            tangent_end: Pt::default(),
+            start_t: NF::ZERO,
+            mid_t: NF::ZERO,
+            end_t: NF::ZERO,
+            start_set: false,
+            end_set: false,
+            opposite_tangents: false,
+        }
+    }
+}
+
+impl QuadConstruct {
+    fn init(&mut self, start: NF, end: NF) -> bool {
+        self.start_t = start;
+        self.mid_t = NF::new_clamped((start.get() + end.get()).half());
+        self.end_t = end;
+        self.start_set = false;
+        self.end_set = false;
+        self.start_t < self.mid_t && self.mid_t < self.end_t
+    }
+
+    fn init_with_start(&mut self, parent: &Self) -> bool {
+        if !self.init(parent.start_t, parent.mid_t) {
+            return false;
+        }
+        self.quad[0] = parent.quad[0];
+        self.tangent_start = parent.tangent_start;
+        self.start_set = true;
+        true
+    }
+
+    fn init_with_end(&mut self, parent: &Self) -> bool {
+        if !self.init(parent.mid_t, parent.end_t) {
+            return false;
+        }
+        self.quad[2] = parent.quad[2];
+        self.tangent_end = parent.tangent_end;
+        self.end_set = true;
+        true
+    }
+}
+
+fn check_quad_linear(quad: &[Pt; 3]) -> (Pt, ReductionType) {
+    let degenerate_ab = degenerate_vector(quad[1] - quad[0]);
+    let degenerate_bc = degenerate_vector(quad[2] - quad[1]);
+    if degenerate_ab & degenerate_bc {
+        return (Pt::zero(), ReductionType::Point);
+    }
+    if degenerate_ab | degenerate_bc {
+        return (Pt::zero(), ReductionType::Line);
+    }
+    if !quad_in_line(quad) {
+        return (Pt::zero(), ReductionType::Quad);
+    }
+    let t = find_quad_max_curvature(quad);
+    if t == NF::ZERO || t == NF::ONE {
+        return (Pt::zero(), ReductionType::Line);
+    }
+    (eval_quad_at(quad, t), ReductionType::Degenerate)
+}
+
+fn degenerate_vector(v: Pt) -> bool {
+    !v.can_normalize()
+}
+
+fn quad_in_line(quad: &[Pt; 3]) -> bool {
+    let mut pt_max = -1.0;
+    let mut outer1 = 0;
+    let mut outer2 = 0;
+    for index in 0..2 {
+        for inner in index + 1..3 {
+            let test_diff = quad[inner] - quad[index];
+            let test_max = test_diff.x.abs().max(test_diff.y.abs());
+            if pt_max < test_max {
+                outer1 = index;
+                outer2 = inner;
+                pt_max = test_max;
+            }
+        }
+    }
+
+    debug_assert!(outer1 <= 1);
+    debug_assert!(outer2 >= 1 && outer2 <= 2);
+    debug_assert!(outer1 < outer2);
+
+    let mid = outer1 ^ outer2 ^ 3;
+    const CURVATURE_SLOP: f32 = 0.000005;
+    let line_slop = pt_max * pt_max * CURVATURE_SLOP;
+    pt_to_line(quad[mid], quad[outer1], quad[outer2]) <= line_slop
+}
+
+fn pt_to_line(pt: Pt, line_start: Pt, line_end: Pt) -> f32 {
+    let dxy = line_end - line_start;
+    let ab0 = pt - line_start;
+    let numer = dxy.dot(ab0);
+    let denom = dxy.dot(dxy);
+    let t = numer / denom;
+    if t >= 0.0 && t <= 1.0 {
+        let hit = Pt::from_xy(
+            line_start.x * (1.0 - t) + line_end.x * t,
+            line_start.y * (1.0 - t) + line_end.y * t,
+        );
+        hit.distance_to_sqd(pt)
+    } else {
+        pt.distance_to_sqd(line_start)
+    }
+}
+
+fn intersect_quad_ray<'a>(line: &[Pt; 2], quad: &[Pt; 3], roots: &'a mut [NFE; 3]) -> &'a [NFE] {
+    let vec = line[1] - line[0];
+    let mut r = [0.0; 3];
+    for n in 0..3 {
+        r[n] = (quad[n].y - line[0].y) * vec.x - (quad[n].x - line[0].x) * vec.y;
+    }
+    let mut a = r[2];
+    let mut b = r[1];
+    let c = r[0];
+    a += c - 2.0 * b;
+    b -= c;
+
+    let len = find_unit_quad_roots(a, 2.0 * b, c, roots);
+    &roots[0..len]
+}
+
+fn points_within_dist(near_pt: Pt, far_pt: Pt, limit: f32) -> bool {
+    near_pt.distance_to_sqd(far_pt) <= limit * limit
+}
+
+fn sharp_angle(quad: &[Pt; 3]) -> bool {
+    let mut smaller = quad[1] - quad[0];
+    let mut larger = quad[1] - quad[2];
+    let smaller_len = smaller.length_sqd();
+    let mut larger_len = larger.length_sqd();
+    if smaller_len > larger_len {
+        std::mem::swap(&mut smaller, &mut larger);
+        larger_len = smaller_len;
+    }
+
+    if !smaller.set_length(larger_len) {
+        return false;
+    }
+
+    let dot = smaller.dot(larger);
+    dot > 0.0
+}
+
+fn pt_in_quad_bounds(quad: &[Pt; 3], pt: Pt, inv_res_scale: f32) -> bool {
+    let x_min = quad[0].x.min(quad[1].x).min(quad[2].x);
+    if pt.x + inv_res_scale < x_min {
+        return false;
+    }
+
+    let x_max = quad[0].x.max(quad[1].x).max(quad[2].x);
+    if pt.x - inv_res_scale > x_max {
+        return false;
+    }
+
+    let y_min = quad[0].y.min(quad[1].y).min(quad[2].y);
+    if pt.y + inv_res_scale < y_min {
+        return false;
+    }
+
+    let y_max = quad[0].y.max(quad[1].y).max(quad[2].y);
+    if pt.y - inv_res_scale > y_max {
+        return false;
+    }
+
+    true
+}
+
+fn check_cubic_linear(
+    cubic: &[Pt; 4],
+    reduction: &mut [Pt; 3],
+    tangent_pt: Option<&mut Pt>,
+) -> ReductionType {
+    let degenerate_ab = degenerate_vector(cubic[1] - cubic[0]);
+    let degenerate_bc = degenerate_vector(cubic[2] - cubic[1]);
+    let degenerate_cd = degenerate_vector(cubic[3] - cubic[2]);
+    if degenerate_ab & degenerate_bc & degenerate_cd {
+        return ReductionType::Point;
+    }
+
+    if degenerate_ab as i32 + degenerate_bc as i32 + degenerate_cd as i32 == 2 {
+        return ReductionType::Line;
+    }
+
+    if !cubic_in_line(cubic) {
+        if let Some(tangent_pt) = tangent_pt {
+            *tangent_pt = if degenerate_ab { cubic[2] } else { cubic[1] };
+        }
+        return ReductionType::Quad;
+    }
+
+    let mut t_values = [NF::ZERO; 3];
+    let t_values = find_cubic_max_curvature(cubic, &mut t_values).to_vec();
+    let mut r_count = 0;
+    for t in t_values {
+        if 0.0 >= t.get() || t.get() >= 1.0 {
+            continue;
+        }
+        reduction[r_count] = eval_cubic_pos_at(cubic, t);
+        if reduction[r_count] != cubic[0] && reduction[r_count] != cubic[3] {
+            r_count += 1;
+        }
+    }
+
+    match r_count {
+        0 => ReductionType::Line,
+        1 => ReductionType::Degenerate,
+        2 => ReductionType::Degenerate2,
+        3 => ReductionType::Degenerate3,
+        _ => unreachable!(),
+    }
+}
+
+fn cubic_in_line(cubic: &[Pt; 4]) -> bool {
+    let mut pt_max = -1.0;
+    let mut outer1 = 0;
+    let mut outer2 = 0;
+    for index in 0..3 {
+        for inner in index + 1..4 {
+            let test_diff = cubic[inner] - cubic[index];
+            let test_max = test_diff.x.abs().max(test_diff.y.abs());
+            if pt_max < test_max {
+                outer1 = index;
+                outer2 = inner;
+                pt_max = test_max;
+            }
+        }
+    }
+    debug_assert!(outer1 <= 2);
+    debug_assert!(outer2 >= 1 && outer2 <= 3);
+    debug_assert!(outer1 < outer2);
+    let mid1 = (1 + (2 >> outer2)) >> outer1;
+    debug_assert!(mid1 <= 2);
+    debug_assert!(outer1 != mid1 && outer2 != mid1);
+    let mid2 = outer1 ^ outer2 ^ mid1;
+    debug_assert!(mid2 >= 1 && mid2 <= 3);
+    debug_assert!(mid2 != outer1 && mid2 != outer2 && mid2 != mid1);
+    let line_slop = pt_max * pt_max * 0.00001;
+
+    pt_to_line(cubic[mid1], cubic[outer1], cubic[outer2]) <= line_slop
+        && pt_to_line(cubic[mid2], cubic[outer1], cubic[outer2]) <= line_slop
+}
+
+/// Resolution scale for stroking under `transform`, as in the
+/// old backend: the larger column length, or 1 when degenerate.
+pub fn compute_resolution_scale(transform: usvg::Transform) -> f32 {
+    let sx = Pt::from_xy(transform.sx, transform.kx).length();
+    let sy = Pt::from_xy(transform.ky, transform.sy).length();
+    if sx.is_finite() && sy.is_finite() {
+        let scale = sx.max(sy);
+        if scale > 0.0 {
+            return scale;
+        }
+    }
+    1.0
+}
+
+/// Stroke `path` in user space and return the outline path,
+/// also in user space. Returns `None` when stroking fails or
+/// the width is not positive and finite.
+pub fn stroke_outline(
+    path: &usvg::geom::path::Path,
+    width: f32,
+    cap: usvg::LineCap,
+    join: usvg::LineJoin,
+    miter_limit: f32,
+    res_scale: f32,
+) -> Option<usvg::geom::path::Path> {
+    if !(width > 0.0) || !width.is_finite() {
+        return None;
+    }
+    let segs: Vec<Seg> = path
+        .segments()
+        .map(|seg| match seg {
+            usvg::geom::path::PathSegment::MoveTo(p) => Seg::MoveTo(Pt::from_xy(p.x, p.y)),
+            usvg::geom::path::PathSegment::LineTo(p) => Seg::LineTo(Pt::from_xy(p.x, p.y)),
+            usvg::geom::path::PathSegment::QuadTo(p1, p2) => {
+                Seg::QuadTo(Pt::from_xy(p1.x, p1.y), Pt::from_xy(p2.x, p2.y))
+            }
+            usvg::geom::path::PathSegment::CubicTo(p1, p2, p3) => Seg::CubicTo(
+                Pt::from_xy(p1.x, p1.y),
+                Pt::from_xy(p2.x, p2.y),
+                Pt::from_xy(p3.x, p3.y),
+            ),
+            usvg::geom::path::PathSegment::Close => Seg::Close,
+        })
+        .collect();
+
+    let outline = Stroker::new().stroke_inner(&segs, width, miter_limit, cap, join, res_scale)?;
+
+    let mut builder = usvg::geom::path::PathBuilder::new();
+    for seg in outline {
+        match seg {
+            Seg::MoveTo(p) => builder.move_to(p.x, p.y),
+            Seg::LineTo(p) => builder.line_to(p.x, p.y),
+            Seg::QuadTo(p1, p2) => builder.quad_to(p1.x, p1.y, p2.x, p2.y),
+            Seg::CubicTo(p1, p2, p3) => builder.cubic_to(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y),
+            Seg::Close => builder.close(),
+        }
+    }
+    builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outline_of(_d: &str, width: f32) -> Option<Vec<Seg>> {
+        let mut b = usvg::geom::path::PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.cubic_to(10.0, 20.0, 30.0, 20.0, 40.0, 0.0);
+        let path = b.finish().unwrap();
+        let segs: Vec<Seg> = path
+            .segments()
+            .map(|seg| match seg {
+                usvg::geom::path::PathSegment::MoveTo(p) => Seg::MoveTo(Pt::from_xy(p.x, p.y)),
+                usvg::geom::path::PathSegment::LineTo(p) => Seg::LineTo(Pt::from_xy(p.x, p.y)),
+                usvg::geom::path::PathSegment::QuadTo(p1, p2) => {
+                    Seg::QuadTo(Pt::from_xy(p1.x, p1.y), Pt::from_xy(p2.x, p2.y))
+                }
+                usvg::geom::path::PathSegment::CubicTo(p1, p2, p3) => Seg::CubicTo(
+                    Pt::from_xy(p1.x, p1.y),
+                    Pt::from_xy(p2.x, p2.y),
+                    Pt::from_xy(p3.x, p3.y),
+                ),
+                usvg::geom::path::PathSegment::Close => Seg::Close,
+            })
+            .collect();
+        Stroker::new().stroke_inner(
+            &segs,
+            width,
+            4.0,
+            usvg::LineCap::Butt,
+            usvg::LineJoin::Miter,
+            1.0,
+        )
+    }
+
+    #[test]
+    fn cubic_stroke_produces_outline() {
+        let out = outline_of("", 2.0).expect("outline");
+        assert!(!out.is_empty());
+        assert!(matches!(out[0], Seg::MoveTo(_)));
+    }
+}

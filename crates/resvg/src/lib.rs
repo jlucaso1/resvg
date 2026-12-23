@@ -25,6 +25,7 @@ pub use usvg;
 
 mod affine;
 mod clip;
+mod curve_stroke;
 mod filter;
 mod flatten;
 mod geom;
