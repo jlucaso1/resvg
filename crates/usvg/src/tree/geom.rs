@@ -1169,7 +1169,7 @@ impl Transform {
             (-f64::from(self.ky) * inv_det) as f32,
             (-f64::from(self.kx) * inv_det) as f32,
             (f64::from(self.sx) * inv_det) as f32,
-            ((f64::from(self.kx) * f64::from(self.ty) - f64::from(self.sx) * f64::from(self.tx))
+            ((f64::from(self.kx) * f64::from(self.ty) - f64::from(self.sy) * f64::from(self.tx))
                 * inv_det) as f32,
             ((f64::from(self.ky) * f64::from(self.tx) - f64::from(self.sx) * f64::from(self.ty))
                 * inv_det) as f32,
