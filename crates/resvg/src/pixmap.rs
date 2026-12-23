@@ -25,6 +25,18 @@ fn demultiply_pixel(px: &mut [u8]) {
     }
 }
 
+fn encode_png_bytes(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(data).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
 fn data_len_for_size(width: u32, height: u32) -> Option<usize> {
     if width == 0 || height == 0 {
         return None;
@@ -137,29 +149,37 @@ impl Pixmap {
         Some(out)
     }
 
-    /// Encodes the pixmap as PNG bytes.
+    /// Encodes the pixmap as PNG bytes. The demultiplied copy stays
+    /// alive next to the pixmap for the duration of the encode.
     pub fn encode_png(&self) -> Result<Vec<u8>, String> {
         let mut demultiplied = self.data.clone();
         for px in demultiplied.chunks_exact_mut(BYTES_PER_PIXEL) {
             demultiply_pixel(px);
         }
+        encode_png_bytes(&demultiplied, self.width, self.height)
+    }
 
-        let mut data = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut data, self.width, self.height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-            writer
-                .write_image_data(&demultiplied)
-                .map_err(|e| e.to_string())?;
+    /// Encodes the pixmap as PNG bytes, demultiplying the owned
+    /// buffer in place. The bytes match `encode_png` on the same
+    /// pixmap, and no second full-size buffer is allocated.
+    pub fn encode_png_owned(mut self) -> Result<Vec<u8>, String> {
+        for px in self.data.chunks_exact_mut(BYTES_PER_PIXEL) {
+            demultiply_pixel(px);
         }
-        Ok(data)
+        encode_png_bytes(&self.data, self.width, self.height)
     }
 
     /// Saves the pixmap as a PNG file.
     pub fn save_png<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
         let data = self.encode_png()?;
+        std::fs::write(path, data).map_err(|e| e.to_string())
+    }
+
+    /// Saves the pixmap as a PNG file, demultiplying the owned
+    /// buffer in place. The file bytes match `save_png` on the
+    /// same pixmap, and no second full-size buffer is allocated.
+    pub fn save_png_owned<P: AsRef<Path>>(self, path: P) -> Result<(), String> {
+        let data = self.encode_png_owned()?;
         std::fs::write(path, data).map_err(|e| e.to_string())
     }
 
@@ -333,5 +353,42 @@ impl std::fmt::Debug for PixmapMut<'_> {
             .field("width", &self.width)
             .field("height", &self.height)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random_pixmap(w: u32, h: u32, opaque: bool) -> Pixmap {
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        for px in pixmap.data_mut().chunks_exact_mut(4) {
+            px[0] = next();
+            px[1] = next();
+            px[2] = next();
+            px[3] = if opaque { 255 } else { next() };
+        }
+        pixmap
+    }
+
+    #[test]
+    fn owned_encode_matches_borrowed_encode_byte_for_byte() {
+        let pixmap = random_pixmap(37, 23, false);
+        let borrowed = pixmap.encode_png().unwrap();
+        let owned = pixmap.clone().encode_png_owned().unwrap();
+        assert_eq!(owned, borrowed);
+    }
+
+    #[test]
+    fn owned_encode_roundtrips_opaque_pixels() {
+        let pixmap = random_pixmap(150, 150, true);
+        let encoded = pixmap.clone().encode_png_owned().unwrap();
+        let decoded = Pixmap::decode_png(&encoded).unwrap();
+        assert_eq!(decoded.data(), pixmap.data());
     }
 }

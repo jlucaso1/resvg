@@ -15,9 +15,9 @@ fn main() {
     }
 }
 
-fn timed<F, T>(perf: bool, name: &str, mut f: F) -> T
+fn timed<F, T>(perf: bool, name: &str, f: F) -> T
 where
-    F: FnMut() -> T,
+    F: FnOnce() -> T,
 {
     let now = std::time::Instant::now();
     let result = f();
@@ -101,12 +101,12 @@ fn process() -> Result<(), String> {
     match args.out_png.unwrap() {
         OutputTo::Stdout => {
             use std::io::Write;
-            let buf = img.encode_png().map_err(|e| e.to_string())?;
+            let buf = img.encode_png_owned().map_err(|e| e.to_string())?;
             std::io::stdout().write_all(&buf).unwrap();
         }
         OutputTo::File(ref file) => {
-            timed(args.perf, "Saving", || {
-                img.save_png(file).map_err(|e| e.to_string())
+            timed(args.perf, "Saving", move || {
+                img.save_png_owned(file).map_err(|e| e.to_string())
             })?;
         }
     };
