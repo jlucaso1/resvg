@@ -90,7 +90,7 @@ lock tool was in the agent tool catalog on 2026-12-23.
 | Binary size, stripped | 3,937,992 bytes at `d08bae06` | 4,069,032 bytes at `13e4834a` |
 | Median wall time, corpus total | 1218.6 ms | 2562.7 ms |
 | Peak RSS, highest value over the corpus | 30,292 KiB | 52,300 KiB at `21c1317e` |
-| Visual suite passes, cargo run | 1859 passed, 0 failed | 1388 passed, 471 failed strict at `9ba14cf5` |
+| Visual suite passes, cargo run | 1859 passed, 0 failed | 1388 passed, 471 failed strict |
 
 The wall time row sums the per-file medians in
 `bench/results/2026-12-23-risco-ab/summary.md`.
@@ -212,7 +212,7 @@ RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 RESVG_DIFFSTAT=1 RESVG_STRICT_DIFFS=1 cargo test --release --test integration
 ```
 
-Strict result at commit `9ba14cf5` is 1388 passed and 471 failed out of
+Strict result at the current head is 1388 passed and 471 failed out of
 1859 tests. The counts came from a full strict run on 2026-12-23 with the
 command above. No `t3-lock` binary was on PATH, so the run was unlocked.
 The counts are deterministic test outcomes and do not depend on timing.
@@ -235,7 +235,7 @@ mean difference is at most 0.5. In 459 it is at most 2. Masking has the
 largest mean differences, at 1.267. Text has the smallest, at 0.071.
 
 The fidelity work raised the strict pass count from 770 at `feb931ab` to
-1388 at `9ba14cf5` in these commits. Supersampled coverage matching the
+1388 at the current head in these commits. Supersampled coverage matching the
 tiny-skia scan converter took the count to 914. Per-pixel sampling for
 nonlinear gradients took it to 942, and centre sampling for those
 gradients took it to 1001. Exact area coverage for hairline strokes took
