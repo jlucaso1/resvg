@@ -756,7 +756,6 @@ fn fill_supersampled<S: FillSink>(
     let sy1 = row1 * 4;
     let mut active: Vec<usize> = Vec::new();
     let mut next = 0usize;
-    let mut inters: Vec<(f64, i32, usize)> = Vec::new();
     let mut keyed: Vec<(i64, i32, usize)> = Vec::new();
     for sy in sy0..sy1 {
         while next < order.len() && segs[order[next]].top <= sy {
@@ -777,10 +776,8 @@ fn fill_supersampled<S: FillSink>(
             keyed.push((x, seg.delta, i));
         }
         keyed.sort_by_key(|k| k.0);
-        inters.clear();
-        inters.extend(keyed.iter().map(|k| (0.0, k.1, k.2)));
         let row_off = ((py - row0) as usize) * cols;
-        for_each_span(&inters, rule, |li, ri| {
+        for_each_span(&keyed, rule, |li, ri| {
             let xl = seg_x_sub(&segs[li], sy).max(col0 * 4);
             let xr = seg_x_sub(&segs[ri], sy).min(col1 * 4);
             if xr <= xl {
@@ -1330,6 +1327,9 @@ fn sweep<S: FillSink>(
             maxx = maxx.max(p.0);
             maxy = maxy.max(p.1);
         }
+        if mode != FillMode::Exact {
+            continue;
+        }
         let n = pts.len();
         let seg_count = if sub.closed { n } else { n.saturating_sub(1) };
         for i in 0..seg_count {
@@ -1352,7 +1352,7 @@ fn sweep<S: FillSink>(
             });
         }
     }
-    if edges.is_empty() || !minx.is_finite() {
+    if !minx.is_finite() || (mode == FillMode::Exact && edges.is_empty()) {
         return;
     }
 
