@@ -87,6 +87,8 @@ fn process() -> Result<(), String> {
         };
         usvg::Tree::from_xmltree(&xml_tree, &args.usvg, &resolvers).map_err(|e| e.to_string())
     })?;
+    drop(xml_tree);
+    drop(svg_data);
 
     if args.query_all {
         return query_all(&tree);
@@ -97,6 +99,7 @@ fn process() -> Result<(), String> {
 
     // Render.
     let img = render_svg(&args, &tree)?;
+    drop(tree);
 
     match args.out_png.unwrap() {
         OutputTo::Stdout => {
