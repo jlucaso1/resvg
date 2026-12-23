@@ -48,21 +48,12 @@ tests/filters/filter/in=StrokePaint
 tests/filters/filter/path-bbox
 tests/filters/filter/transform-on-shape
 tests/filters/filter/transform-on-shape-with-filter-region
-tests/filters/filter/with-clip-path
-tests/filters/filter/with-clip-path-and-mask
-tests/filters/filter/with-mask
 tests/filters/filter/with-multiple-transforms-1
 tests/masking/clipPath/clip-path-on-child-with-transform
 tests/masking/clipPath/clip-path-with-transform-on-text
 tests/masking/clipPath/clipPathUnits=objectBoundingBox
-tests/masking/mask/mask-on-self-with-mixed-mask-type
 tests/masking/mask/on-a-small-object
-tests/masking/mask/on-group-with-transform
-tests/masking/mask/recursive-on-child
 tests/masking/mask/with-clip-path
-tests/masking/mask/with-opacity-1
-tests/masking/mask/with-opacity-2
-tests/masking/mask/with-opacity-3
 tests/paint-servers/linearGradient/color-interpolation=linearRGB-with-stop-opacity
 tests/paint-servers/pattern/attributes-via-xlink-href
 tests/paint-servers/pattern/child-with-invalid-FuncIRI
@@ -117,7 +108,6 @@ tests/painting/fill/pattern-on-text
 tests/painting/image-rendering/optimizeSpeed-on-SVG
 tests/painting/marker/marker-on-circle
 tests/painting/marker/marker-on-rounded-rect
-tests/painting/marker/nested
 tests/painting/marker/on-ArcTo
 tests/painting/marker/orient=auto-on-M-C-C-1
 tests/painting/marker/orient=auto-on-M-C-C-2
@@ -145,7 +135,6 @@ tests/painting/marker/with-viewBox-and-preserveAspectRatio=slice
 tests/painting/mix-blend-mode/color
 tests/painting/mix-blend-mode/hue
 tests/painting/mix-blend-mode/opacity-on-element
-tests/painting/mix-blend-mode/opacity-on-group
 tests/painting/mix-blend-mode/saturation
 tests/painting/opacity/bBox-impact
 tests/painting/opacity/group-opacity
