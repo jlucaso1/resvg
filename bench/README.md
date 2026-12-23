@@ -522,3 +522,138 @@ Compare pixel means per category against the table above.
 Quote wall time only with its load record.
 Quote RSS and binary size from `results.json`.
 Report losses with wins.
+
+### Text fusion runs at `7ee2a304`
+
+Commit `7ee2a3045136833b342dc01b367d54db2993336c` fuses curve subdivision
+point emission in `crates/resvg/src/flatten.rs`. The README subsection
+"Fused curve subdivision in glyph fills" describes the change. Builds for
+these runs used `cargo build --release` in fresh target directories with
+`CARGO_INCREMENTAL=0`. The mbx cargo wrapper otherwise compiles changed
+crates incrementally, and incremental release code on this machine leaves
+`SolidSink::put` out of line for about 67M extra Ir on the diagnostic file
+(601,726,022 Ir for unchanged code compiled incrementally, against
+534,468,702 Ir for a whitespace-only change compiled with incremental
+off). Fork binary at `7ee2a304` is 5,571,808 bytes unstripped and 4,200,104
+bytes stripped, sha256
+`c0705e0054275f6f94762ea83011e9c78af524ff4b9db424d402935a8078d5c5`.
+Upstream at `d08bae06` rebuilt the same way keeps sha256
+`5dc406a3e048db401b818c09cf1f40e14ca089dd89359f438945d6b0410535e2`,
+5,261,768 bytes unstripped and 3,937,992 bytes stripped.
+
+The corpus `text-heavy.svg` renders no glyphs on this machine. Fontdb maps
+the generic families to Arial, Times New Roman and Courier New and none of
+those fonts is installed. Both binaries drop all 17 text elements with the
+same warnings and produce byte-identical PNGs. The diagnostic file
+`glyph-diag.svg` keeps the same words and sizes and names DejaVu Sans,
+DejaVu Serif and DejaVu Sans Mono instead. Both binaries again produce
+byte-identical PNGs on it. The diagnostic file is a profiling input only.
+It is not part of the corpus.
+
+Callgrind Ir totals come from single runs of
+`valgrind --tool=callgrind` on each binary. Ir counts executed
+instructions and does not depend on load.
+
+| file | upstream Ir | fork `de4a9a10` Ir | fork `7ee2a304` Ir | fork `41cc70e8` Ir | fork `9a79c953` Ir |
+|---|---|---|---|---|---|
+| text-heavy.svg (corpus) | 216,176,202 | 264,465,645 | 264,460,759 | 266,585,956 | 221,491,184 |
+| glyph-diag.svg (diagnostic) | 457,430,277 | 534,543,868 | 526,400,302 | 532,027,456 | 478,216,561 |
+
+Sibling commits landed on top of `7ee2a304` before these runs were
+finalized. `e7f3cec3` fills pad gradient spans from a row slice in
+`paint.rs` and `raster.rs`. `41cc70e8` specializes normal layer
+compositing in `surface.rs`. `9a79c953` fast-paths fully covered spans
+in the solid and lowp fill sinks in `raster.rs`. The `9a79c953` fork
+binary is 5,574,160 bytes unstripped and 4,200,104 bytes stripped,
+sha256 `9fff4141ca5e575bc8d3e4ac28338edbde217bcf0f4463fc1a3fd39e5e908712`,
+built with the direct nightly-2026-11-13 toolchain binaries. PNG output
+at `9a79c953` stays byte-identical to the `de4a9a10` outputs on every
+corpus file and on the diagnostic file. Sweep self cost on the
+diagnostic file grows from 107,347,867 Ir at `7ee2a304` to 111,339,683
+Ir at `41cc70e8`, then falls to 50,036,269 Ir at `9a79c953`. Flatten
+self costs match between the fused builds to within a few hundred Ir
+(2,980,855 Ir at `9a79c953` against 2,981,239 Ir at `7ee2a304`), so the
+grow-back and the later fall sit in the scan converter changes, not in
+subdivision.
+
+The diagnostic fork delta is 8,143,566 Ir (1.52 percent). A whitespace-only
+rebuild at `de4a9a10` measured 534,468,702 Ir on the same file, so build
+layout variation alone accounts for 75,166 Ir. PNG deflate on the
+diagnostic file takes 258,654,404 Ir in every binary. Allocator self costs
+fall in the fused build. `_int_free` goes from 6,839,509 Ir to 4,794,723
+Ir and `_int_realloc` from 1,738,937 Ir to 604,716 Ir.
+
+The corpus fork delta is 4,886 Ir. No glyph subdivision runs on that file
+here. Its 48,289,443 Ir fork excess over upstream sits in the scan
+converter and encode paths. On that file fork `sweep` self cost is
+62,328,903 Ir for the 1600 by 1200 background rect. Upstream spends
+1,000,800 Ir in `blit_rect`, 719,874 Ir in `SuperBlitter::blit_h` and
+446,607 Ir in `fill_path_impl` there, then 24,960,007 Ir in
+`take_demultiplied`. Fork `encode_png` takes 11,520,042 Ir. Deflate takes
+156,521,953 Ir in both binaries on that file.
+
+On the diagnostic file fork `sweep` self cost is 107,347,867 Ir, its
+supersampled sorts take about 17M Ir and `spans` takes 5,026,654 Ir.
+Upstream fill stages on the same file are `fill_path_impl` at 21,679,842
+Ir, `SuperBlitter::blit_h` at 13,999,567 Ir, `AlphaRuns::break_run` at
+9,939,856 Ir plus 2,531,989 Ir in its second clone, lowp `load_dst_tail`
+at 16,408,080 Ir, lowp `start` at 4,343,848 Ir, lowp `store_tail` at
+2,670,552 Ir plus 1,507,416 Ir, `uniform_color` at 1,435,707 Ir,
+`blit_anti_h` at 3,922,173 Ir and edge sorts at about 6.6M Ir. Report for
+the scan converter scope, with no edits made there in this change:
+
+- `sweep` at `crates/resvg/src/raster.rs:1109` builds an f64 `Edge` vec
+  and runs a bounds pass over every point for every fill. Supersampled
+  and center modes then rebuild their own segment vecs from the same
+  points (`fill_supersampled` at line 492, `fill_center` at line 649),
+  so the Edge vec is discarded work in those modes.
+- `fill_supersampled` allocates a zeroed alpha vec sized to the fill
+  bounds on every call (line 550) and sorts the active edge set on every
+  subrow (line 583).
+- `SolidSink::span` at line 377 called `put` (line 340) once per covered
+  pixel, full coverage runs included, at `de4a9a10` through `41cc70e8`.
+  `put` recomputes the pixel index with checked multiplies and runs
+  div255 blending per pixel. Commit `9a79c953` fast-paths fully covered
+  spans in the solid and lowp sinks. Corpus sweep self cost falls from
+  62,328,903 Ir to 18,454,409 Ir with that commit. The first two bullets
+  still describe open costs at `9a79c953`.
+
+Wall runs at `9a79c953` passed the `--max-load1 2` gate. The load1 fields
+in the results files are 1.48 (corpus) and 1.36 (diagnostic), with no
+concurrent cargo or rustc processes recorded at either start. The gated
+corpus run sits in `results/2026-12-23-text-fusion-ab/` (7 reps, 2
+warmup). Its per-file medians sum to 971.3 ms upstream and 958.8 ms fork
+(ratio 0.9871). The recorded quiet run at `de4a9a10` sums to 972.9 ms and
+1200.5 ms (ratio 1.2340). Most of that corpus change comes from the
+sibling commits named above. Text-heavy medians in the gated run are
+38.3 ms upstream and 43.6 ms fork (ratio 1.1405), against 38.4 ms and
+45.6 ms (ratio 1.1878) recorded. Gated runs at `7ee2a304` and `41cc70e8`
+read 1.1549 and 1.1733 on the same file. The gated diagnostic run sits
+in `results/2026-12-23-text-fusion-diag/` (15 reps, 3 warmup). Its
+medians are 86.2 ms upstream and 91.7 ms fork (ratio 1.0643). The Ir
+tables carry the before and after fork claims for subdivision. Peak RSS
+in the gated corpus run is 30,308 KiB upstream and 31,444 KiB fork, both
+on `large-illustration.svg`. Recorded quiet peaks are 30,368 KiB and
+31,408 KiB. Text-heavy RSS medians in the gated run are 19,364 KiB
+upstream and 19,660 KiB fork.
+
+Strict suite passes 1859 of 1859 tests at `7ee2a304`, at `41cc70e8` and
+at `9a79c953` with `RESVG_STRICT_DIFFS=1 cargo test --release --test
+integration`. `known-diffs.txt` stays empty at all three commits.
+
+Binary size attribution comes from `nm -S -C` on the unstripped binaries
+at `9a79c953` and upstream `d08bae06`. The fork `resvg` crate holds
+208,244 bytes of function symbols against 41,024 bytes upstream. Fork
+modules are raster at 58,804 bytes (four `sweep` instantiations of about
+10K each), curve_stroke at 44,592 bytes, flatten at 20,388 bytes (360
+bytes under the pre-fusion flatten module measured at `7ee2a304`), paint
+at 13,780 bytes and image at 16,420 bytes.
+Risco holds 74,372 bytes in total and replaces tiny-skia at 134,132 bytes
+plus tiny-skia-path at 46,640 bytes. The `core` namespace holds 519,128
+bytes in the fork against 365,512 bytes upstream. `core::slice` alone
+holds 257,068 bytes in the fork, mostly sort instantiations from fork
+call sites. Usvg holds 370,848 bytes in the fork against 311,060 bytes
+upstream. The fusion change itself keeps the stripped fork size at
+4,200,104 bytes at `7ee2a304`, `41cc70e8` and `9a79c953`. No other size
+cut landed in this scope. The four sweep copies belong to the scan
+converter scope above.
