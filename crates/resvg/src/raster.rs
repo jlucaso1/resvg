@@ -292,6 +292,73 @@ impl FillSink for LowpSink<'_> {
     }
 }
 
+/// Low-precision sink for one solid colour. The premultiplied
+/// bytes follow the old backend uniform colour setup:
+/// float premultiply of the straight bytes, scaled by 255 and
+/// truncated after +0.5.
+struct SolidSink<'a> {
+    data: &'a mut [u8],
+    width: u32,
+    premult: [u32; 3],
+    alpha: u32,
+    opaque: bool,
+}
+
+impl SolidSink<'_> {
+    fn put(&mut self, x: i32, y: i32, cov: u32) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let idx = (y as usize)
+            .checked_mul(self.width as usize)
+            .and_then(|row| row.checked_add(x as usize))
+            .and_then(|px| px.checked_mul(4));
+        let Some(idx) = idx else { return };
+        if idx + 4 > self.data.len() {
+            return;
+        }
+        let cov = cov.min(255);
+        let data = &mut self.data[idx..idx + 4];
+        if self.opaque {
+            let rest = 255 - cov;
+            for channel in 0..3 {
+                let out = div255(u32::from(data[channel]) * rest + self.premult[channel] * cov);
+                data[channel] = out.min(255) as u8;
+            }
+            let out_a = div255(u32::from(data[3]) * rest + 255 * cov);
+            data[3] = out_a.min(255) as u8;
+            return;
+        }
+        let sa = div255(self.alpha * cov);
+        let rest = 255 - sa;
+        for channel in 0..3 {
+            let p = div255(self.premult[channel] * cov);
+            let out = p + div255(u32::from(data[channel]) * rest);
+            data[channel] = out.min(255) as u8;
+        }
+        let out_a = sa + div255(u32::from(data[3]) * rest);
+        data[3] = out_a.min(255) as u8;
+    }
+}
+
+impl FillSink for SolidSink<'_> {
+    fn span(&mut self, x0: i32, x1: i32, y: i32) {
+        for x in x0..x1 {
+            self.put(x, y, 255);
+        }
+    }
+
+    fn pixel(&mut self, x: i32, y: i32, coverage: f64) {
+        let cov = (coverage * 255.0).round().clamp(0.0, 255.0) as u32;
+        self.put(x, y, cov);
+    }
+}
+
+fn premultiply_u8(c: u8, a: u8) -> u32 {
+    let premult = (f32::from(c) / 255.0) * (f32::from(a) / 255.0);
+    (premult * 255.0 + 0.5) as u32
+}
+
 struct SSeg {
     top: i32,
     bottom: i32,
@@ -540,6 +607,36 @@ pub fn fill_polygons_lowp(
         data,
         width,
         opaque: paint.is_opaque_gradient(),
+    };
+    let mode = if aa {
+        FillMode::Super
+    } else {
+        FillMode::Center
+    };
+    sweep(polys, rule, mode, width, height, &mut sink);
+}
+
+/// Fill with a solid paint straight into premultiplied target
+/// bytes, source-over, using low-precision pipeline arithmetic.
+pub fn fill_polygons_solid(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    polys: &[Subpath],
+    rule: usvg::FillRule,
+    aa: bool,
+    color: [u8; 4],
+) {
+    let mut sink = SolidSink {
+        data,
+        width,
+        premult: [
+            premultiply_u8(color[0], color[3]),
+            premultiply_u8(color[1], color[3]),
+            premultiply_u8(color[2], color[3]),
+        ],
+        alpha: u32::from(color[3]),
+        opaque: color[3] == 255,
     };
     let mode = if aa {
         FillMode::Super

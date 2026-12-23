@@ -161,6 +161,21 @@ fn draw_polygons(
         }
         return;
     }
+    if let Paint::Solid(color) = paint {
+        if !exact {
+            let (width, height) = (surface.width(), surface.height());
+            crate::raster::fill_polygons_solid(
+                surface.data_mut(),
+                width,
+                height,
+                polys,
+                rule,
+                aa,
+                *color,
+            );
+            return;
+        }
+    }
     let mut batch = risco::Batch::default();
     if exact {
         fill_polygons_exact(
