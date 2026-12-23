@@ -59,6 +59,10 @@ python3 bench/bench.py \
 
 Defaults are 5 timed reps and 1 warmup rep per file.
 Rep order alternates between the two binaries to reduce order bias.
+Pass `--max-load1 <cpus>` to refuse a contended run.
+The script checks the 1 minute load average after taking the lock and before measuring.
+A contended run still records useful noise data.
+It does not prove an A/B difference.
 Wall time comes from a monotonic clock around the child process.
 Peak RSS comes from `wait4` rusage for that child. Units are KiB on Linux.
 

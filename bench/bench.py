@@ -127,16 +127,22 @@ def summarize(samples):
 
 def machine_info():
     cpu_model = "unknown"
+    cpu_part = None
     try:
         with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
             for line in f:
-                if line.lower().startswith("model name"):
+                low = line.lower()
+                if low.startswith("model name"):
                     cpu_model = line.split(":", 1)[1].strip()
                     break
                 if line.startswith("Hardware"):
                     cpu_model = line.split(":", 1)[1].strip()
+                if line.startswith("CPU part"):
+                    cpu_part = line.split(":", 1)[1].strip()
     except OSError:
         pass
+    if cpu_model == "unknown" and cpu_part:
+        cpu_model = f"aarch64 CPU part {cpu_part}"
     mem_total_kb = None
     try:
         with open("/proc/meminfo", encoding="utf-8") as f:
@@ -190,6 +196,12 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--lock-file", default=None)
+    ap.add_argument(
+        "--max-load1",
+        type=float,
+        default=None,
+        help="abort before measuring when the 1 minute load average exceeds this value",
+    )
     ap.add_argument("--files", default=None, help="comma separated subset of corpus file names")
     args = ap.parse_args()
 
@@ -232,6 +244,14 @@ def main() -> int:
             }
 
         builds_at_start = concurrent_builds()
+        if args.max_load1 is not None:
+            load1 = machine_info().get("loadavg_1min_at_start")
+            if load1 is not None and load1 > args.max_load1:
+                print(
+                    f"load average {load1} exceeds --max-load1 {args.max_load1}; refusing to measure",
+                    file=sys.stderr,
+                )
+                return 3
         results = {"files": {}}
         failures = 0
         for fname in files:
