@@ -2,14 +2,7 @@ tests/filters/feFlood/complex-transform
 tests/filters/feImage/link-on-an-element-with-complex-transform
 tests/filters/feTurbulence/complex-transform
 tests/filters/filter/with-multiple-transforms-1
-tests/paint-servers/pattern/fractional-tile-size
-tests/paint-servers/pattern/invalid-patternUnits-and-patternContentUnits
-tests/paint-servers/pattern/text-child
-tests/paint-servers/pattern/with-patternTransform
 tests/painting/context/with-gradient-in-use
-tests/painting/context/with-pattern-and-transform-in-use
 tests/painting/context/with-pattern-in-use
-tests/painting/context/with-pattern-objectBoundingBox-in-use
 tests/painting/context/with-pattern-on-marker
-tests/painting/context/with-viewbox
 tests/structure/image/embedded-16bit-png
